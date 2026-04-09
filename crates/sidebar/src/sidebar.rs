@@ -3861,8 +3861,60 @@ impl Sidebar {
         Some(multi_workspace.project_group_key_for_workspace(multi_workspace.workspace(), cx))
     }
 
+    /// Returns the scoped section key for the currently active entry.
+    ///
+    /// Unlike `active_project_group_key`, which returns the combined group key for
+    /// the active workspace, this returns a scope-narrowed key when the active entry
+    /// is a thread or draft scoped to an individual project root.
+    fn active_section_key(&self, cx: &App) -> Option<ProjectGroupKey> {
+        match self.active_entry.as_ref() {
+            Some(ActiveEntry::Draft(workspace, scope)) => {
+                let host = self
+                    .multi_workspace
+                    .upgrade()
+                    .map(|mw| {
+                        mw.read(cx)
+                            .project_group_key_for_workspace(workspace, cx)
+                            .host()
+                    })
+                    .unwrap_or(None);
+                Some(ProjectGroupKey::new(host, scope.clone()))
+            }
+            Some(ActiveEntry::Thread { session_id, .. }) => {
+                // Find the thread in the current contents to get its folder_paths,
+                // then construct the section key from those paths.
+                self.contents.entries.iter().find_map(|entry| match entry {
+                    ListEntry::Thread(thread)
+                        if &thread.metadata.session_id == session_id =>
+                    {
+                        let host = match &thread.workspace {
+                            ThreadEntryWorkspace::Open(ws) => self
+                                .multi_workspace
+                                .upgrade()
+                                .map(|mw| {
+                                    mw.read(cx)
+                                        .project_group_key_for_workspace(ws, cx)
+                                        .host()
+                                })
+                                .unwrap_or(None),
+                            ThreadEntryWorkspace::Closed {
+                                project_group_key, ..
+                            } => project_group_key.host(),
+                        };
+                        Some(ProjectGroupKey::new(
+                            host,
+                            thread.metadata.folder_paths.clone(),
+                        ))
+                    }
+                    _ => None,
+                })
+            }
+            None => self.active_project_group_key(cx),
+        }
+    }
+
     fn active_project_header_position(&self, cx: &App) -> Option<usize> {
-        let active_key = self.active_project_group_key(cx)?;
+        let active_key = self.active_section_key(cx)?;
         self.contents
             .project_header_indices
             .iter()
@@ -3909,7 +3961,7 @@ impl Sidebar {
 
         if let Some(workspace) = self.multi_workspace.upgrade().and_then(|mw| {
             mw.read(cx)
-                .workspace_for_paths(key.path_list(), key.host().as_ref(), cx)
+                .workspace_containing_paths(key.path_list(), key.host().as_ref(), cx)
         }) {
             multi_workspace.update(cx, |multi_workspace, cx| {
                 multi_workspace.activate(workspace, window, cx);
@@ -4055,7 +4107,7 @@ impl Sidebar {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(active_key) = self.active_project_group_key(cx) else {
+        let Some(active_key) = self.active_section_key(cx) else {
             return;
         };
         self.expand_thread_group(&active_key, cx);
@@ -4067,7 +4119,7 @@ impl Sidebar {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(active_key) = self.active_project_group_key(cx) else {
+        let Some(active_key) = self.active_section_key(cx) else {
             return;
         };
         self.collapse_thread_group(&active_key, cx);
