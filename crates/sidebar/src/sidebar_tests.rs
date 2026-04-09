@@ -2611,11 +2611,14 @@ async fn test_new_thread_button_works_after_adding_folder(cx: &mut TestAppContex
         );
     });
 
-    // Actually click "New Thread" by calling create_new_thread and
-    // verify a new draft is created.
+    // Actually click "New Thread" by calling create_new_thread with the combined
+    // scope (bypassing the picker, since we know the exact scope we want).
     let workspace = multi_workspace.read_with(cx, |mw, _cx| mw.workspace().clone());
+    let combined_scope = workspace.read_with(cx, |ws, cx| {
+        workspace::PathList::new(&ws.root_paths(cx))
+    });
     sidebar.update_in(cx, |sidebar, window, cx| {
-        sidebar.create_new_thread(&workspace, window, cx);
+        sidebar.create_new_thread(&workspace, Some(combined_scope), window, cx);
     });
     cx.run_until_parked();
 

@@ -16,9 +16,9 @@ use agent_ui::{
 use chrono::{DateTime, Utc};
 use editor::Editor;
 use gpui::{
-    Action as _, AnyElement, App, Context, DismissEvent, Entity, FocusHandle, Focusable,
-    KeyContext, ListState, Pixels, Render, SharedString, Task, WeakEntity, Window, WindowHandle,
-    linear_color_stop, linear_gradient, list, prelude::*, px,
+    Action as _, AnyElement, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle,
+    Focusable, KeyContext, ListState, Pixels, Render, SharedString, Task, WeakEntity, Window,
+    WindowHandle, linear_color_stop, linear_gradient, list, prelude::*, px,
 };
 use menu::{
     Cancel, Confirm, SelectChild, SelectFirst, SelectLast, SelectNext, SelectParent, SelectPrevious,
@@ -437,6 +437,136 @@ fn connect_remote(
     remote_connection::connect_with_modal(&modal_workspace, connection_options, window, cx)
 }
 
+enum ScopePickerEvent {
+    Confirmed {
+        workspace: Entity<Workspace>,
+        scope: PathList,
+    },
+}
+
+impl EventEmitter<ScopePickerEvent> for ScopePickerModal {}
+impl EventEmitter<DismissEvent> for ScopePickerModal {}
+
+struct ScopePickerModal {
+    focus_handle: FocusHandle,
+    /// Each entry is a (display label, path list) pair.
+    scopes: Vec<(SharedString, PathList)>,
+    selected_index: usize,
+    workspace: Entity<Workspace>,
+}
+
+impl ScopePickerModal {
+    fn new(
+        scopes: Vec<(SharedString, PathList)>,
+        workspace: Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus_handle = cx.focus_handle();
+        cx.on_focus_out(&focus_handle, window, |_this, _event, _window, cx| {
+            cx.emit(DismissEvent);
+        })
+        .detach();
+        Self {
+            focus_handle,
+            scopes,
+            selected_index: 0,
+            workspace,
+        }
+    }
+
+    fn confirm(&mut self, _: &Confirm, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((_, scope)) = self.scopes.get(self.selected_index) {
+            cx.emit(ScopePickerEvent::Confirmed {
+                workspace: self.workspace.clone(),
+                scope: scope.clone(),
+            });
+        }
+        cx.emit(DismissEvent);
+    }
+
+    fn cancel(&mut self, _: &Cancel, _window: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(DismissEvent);
+    }
+
+    fn select_next(&mut self, _: &SelectNext, _window: &mut Window, cx: &mut Context<Self>) {
+        if !self.scopes.is_empty() {
+            self.selected_index = (self.selected_index + 1) % self.scopes.len();
+            cx.notify();
+        }
+    }
+
+    fn select_previous(
+        &mut self,
+        _: &SelectPrevious,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.scopes.is_empty() {
+            self.selected_index =
+                (self.selected_index + self.scopes.len() - 1) % self.scopes.len();
+            cx.notify();
+        }
+    }
+}
+
+impl Focusable for ScopePickerModal {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for ScopePickerModal {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let scope_items: Vec<AnyElement> = self
+            .scopes
+            .iter()
+            .enumerate()
+            .map(|(ix, (label, scope))| {
+                let is_selected = ix == self.selected_index;
+                let scope = scope.clone();
+                div()
+                    .id(ix)
+                    .px_2()
+                    .py_1()
+                    .cursor_pointer()
+                    .rounded_md()
+                    .when(is_selected, |el| el.bg(cx.theme().colors().element_selected))
+                    .hover(|el| el.bg(cx.theme().colors().element_hover))
+                    .child(Label::new(label.clone()).size(LabelSize::Small))
+                    .on_click({
+                        let scope = scope.clone();
+                        let workspace = self.workspace.clone();
+                        cx.listener(move |_this, _event, _window, cx| {
+                            cx.emit(ScopePickerEvent::Confirmed {
+                                workspace: workspace.clone(),
+                                scope: scope.clone(),
+                            });
+                            cx.emit(DismissEvent);
+                        })
+                    })
+                    .into_any_element()
+            })
+            .collect();
+
+        div()
+            .key_context("ScopePicker")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::confirm))
+            .on_action(cx.listener(Self::cancel))
+            .on_action(cx.listener(Self::select_next))
+            .on_action(cx.listener(Self::select_previous))
+            .bg(cx.theme().colors().elevated_surface_background)
+            .border_1()
+            .border_color(cx.theme().colors().border)
+            .rounded_md()
+            .shadow_md()
+            .p_1()
+            .w_full()
+            .children(scope_items)
+    }
+}
+
 /// The sidebar re-derives its entire entry list from scratch on every
 /// change via `update_entries` → `rebuild_contents`. Avoid adding
 /// incremental or inter-event coordination state — if something can
@@ -467,6 +597,8 @@ pub struct Sidebar {
     thread_last_message_sent_or_queued: HashMap<acp::SessionId, DateTime<Utc>>,
     thread_switcher: Option<Entity<ThreadSwitcher>>,
     _thread_switcher_subscriptions: Vec<gpui::Subscription>,
+    scope_picker: Option<Entity<ScopePickerModal>>,
+    _scope_picker_subscriptions: Vec<gpui::Subscription>,
     pending_remote_thread_activation: Option<acp::SessionId>,
     view: SidebarView,
     restoring_tasks: HashMap<acp::SessionId, Task<()>>,
@@ -583,6 +715,8 @@ impl Sidebar {
             thread_last_message_sent_or_queued: HashMap::new(),
             thread_switcher: None,
             _thread_switcher_subscriptions: Vec::new(),
+            scope_picker: None,
+            _scope_picker_subscriptions: Vec::new(),
             pending_remote_thread_activation: None,
             view: SidebarView::default(),
             restoring_tasks: HashMap::new(),
@@ -1789,9 +1923,10 @@ impl Sidebar {
                                 })
                                 .on_click(cx.listener(
                                     move |this, _, window, cx| {
+                                        let scope = Some(key.path_list().clone());
                                         this.collapsed_groups.remove(&key);
                                         this.selection = None;
-                                        this.create_new_thread(&workspace, window, cx);
+                                        this.create_new_thread(&workspace, scope, window, cx);
                                     },
                                 )),
                             )
@@ -2273,13 +2408,14 @@ impl Sidebar {
             ListEntry::DraftThread { key, workspace, .. } => {
                 let key = key.clone();
                 let workspace = workspace.clone();
+                let scope = Some(key.path_list().clone());
                 if let Some(workspace) = workspace.or_else(|| {
                     self.multi_workspace.upgrade().and_then(|mw| {
                         mw.read(cx)
-                            .workspace_for_paths(key.path_list(), key.host().as_ref(), cx)
+                            .workspace_containing_paths(key.path_list(), key.host().as_ref(), cx)
                     })
                 }) {
-                    self.create_new_thread(&workspace, window, cx);
+                    self.create_new_thread(&workspace, scope, window, cx);
                 } else {
                     self.open_workspace_for_group(&key, window, cx);
                 }
@@ -3821,10 +3957,50 @@ impl Sidebar {
             return;
         };
 
-        self.create_new_thread(&workspace, window, cx);
+        self.create_new_thread(&workspace, None, window, cx);
     }
 
     fn create_new_thread(
+        &mut self,
+        workspace: &Entity<Workspace>,
+        scope: Option<PathList>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(multi_workspace) = self.multi_workspace.upgrade() else {
+            return;
+        };
+
+        // For multi-folder workspaces without an explicit scope, show a picker.
+        if scope.is_none() && workspace.read(cx).visible_worktrees(cx).count() > 1 {
+            self.show_scope_picker(workspace, window, cx);
+            return;
+        }
+
+        let scope = scope.unwrap_or_else(|| {
+            multi_workspace
+                .read(cx)
+                .project_group_key_for_workspace(workspace, cx)
+                .path_list()
+                .clone()
+        });
+        self.active_entry = Some(ActiveEntry::Draft(workspace.clone(), scope.clone()));
+
+        multi_workspace.update(cx, |multi_workspace, cx| {
+            multi_workspace.activate(workspace.clone(), window, cx);
+        });
+
+        workspace.update(cx, |workspace, cx| {
+            if let Some(agent_panel) = workspace.panel::<AgentPanel>(cx) {
+                agent_panel.update(cx, |panel, cx| {
+                    panel.new_thread_with_scope(scope, window, cx);
+                });
+            }
+            workspace.focus_panel::<AgentPanel>(window, cx);
+        });
+    }
+
+    fn show_scope_picker(
         &mut self,
         workspace: &Entity<Workspace>,
         window: &mut Window,
@@ -3834,25 +4010,84 @@ impl Sidebar {
             return;
         };
 
-        let scope = multi_workspace
-            .read(cx)
-            .project_group_key_for_workspace(workspace, cx)
-            .path_list()
-            .clone();
-        self.active_entry = Some(ActiveEntry::Draft(workspace.clone(), scope));
+        let group_key =
+            multi_workspace
+                .read(cx)
+                .project_group_key_for_workspace(workspace, cx);
+        let workspace_paths = group_key.path_list();
 
-        multi_workspace.update(cx, |multi_workspace, cx| {
-            multi_workspace.activate(workspace.clone(), window, cx);
-        });
+        // Build the list of choosable scopes: one per individual root, plus the combined.
+        let mut scope_path_lists: Vec<PathList> = workspace_paths
+            .paths()
+            .iter()
+            .map(|p| PathList::new(std::slice::from_ref(p)))
+            .collect();
+        let combined = workspace_paths.clone();
+        if !scope_path_lists.contains(&combined) {
+            scope_path_lists.push(combined);
+        }
 
-        workspace.update(cx, |workspace, cx| {
-            if let Some(agent_panel) = workspace.panel::<AgentPanel>(cx) {
-                agent_panel.update(cx, |panel, cx| {
-                    panel.new_thread(&NewThread, window, cx);
-                });
-            }
-            workspace.focus_panel::<AgentPanel>(window, cx);
-        });
+        let scopes: Vec<(SharedString, PathList)> = scope_path_lists
+            .into_iter()
+            .map(|path_list| {
+                let label = ProjectGroupKey::new(group_key.host(), path_list.clone())
+                    .display_name();
+                (label, path_list)
+            })
+            .collect();
+
+        let picker = cx.new(|cx| ScopePickerModal::new(scopes, workspace.clone(), window, cx));
+        let workspace = workspace.clone();
+
+        let mut subscriptions = Vec::new();
+        subscriptions.push(cx.subscribe_in(
+            &picker,
+            window,
+            move |this, _emitter, event: &ScopePickerEvent, window, cx| match event {
+                ScopePickerEvent::Confirmed {
+                    workspace,
+                    scope,
+                } => {
+                    this.dismiss_scope_picker(cx);
+                    this.create_new_thread(workspace, Some(scope.clone()), window, cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &picker,
+            window,
+            |this, _emitter, _event: &DismissEvent, _window, cx| {
+                this.dismiss_scope_picker(cx);
+            },
+        ));
+
+        let overlay_view = gpui::AnyView::from(picker.clone());
+        self.scope_picker = Some(picker);
+        self._scope_picker_subscriptions = subscriptions;
+
+        if let Some(mw) = self.multi_workspace.upgrade() {
+            mw.update(cx, |mw, cx| {
+                mw.activate(workspace, window, cx);
+                mw.set_sidebar_overlay(Some(overlay_view), cx);
+            });
+        }
+
+        let focus = self
+            .scope_picker
+            .as_ref()
+            .map(|p| p.focus_handle(cx))
+            .unwrap();
+        window.focus(&focus, cx);
+    }
+
+    fn dismiss_scope_picker(&mut self, cx: &mut Context<Self>) {
+        self.scope_picker = None;
+        self._scope_picker_subscriptions.clear();
+        if let Some(mw) = self.multi_workspace.upgrade() {
+            mw.update(cx, |mw, cx| {
+                mw.set_sidebar_overlay(None, cx);
+            });
+        }
     }
 
     fn active_project_group_key(&self, cx: &App) -> Option<ProjectGroupKey> {
@@ -4134,7 +4369,7 @@ impl Sidebar {
         let Some(workspace) = self.active_workspace(cx) else {
             return;
         };
-        self.create_new_thread(&workspace, window, cx);
+        self.create_new_thread(&workspace, None, window, cx);
     }
 
     fn render_draft_thread(
@@ -4219,12 +4454,13 @@ impl Sidebar {
             .selected(false)
             .focused(is_selected)
             .on_click(cx.listener(move |this, _, window, cx| {
+                let scope = Some(key.path_list().clone());
                 this.selection = None;
                 if let Some(workspace) = this.multi_workspace.upgrade().and_then(|mw| {
                     mw.read(cx)
-                        .workspace_for_paths(key.path_list(), key.host().as_ref(), cx)
+                        .workspace_containing_paths(key.path_list(), key.host().as_ref(), cx)
                 }) {
-                    this.create_new_thread(&workspace, window, cx);
+                    this.create_new_thread(&workspace, scope, window, cx);
                 } else {
                     this.open_workspace_for_group(&key, window, cx);
                 }
