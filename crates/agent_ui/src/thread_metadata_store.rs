@@ -514,6 +514,36 @@ impl ThreadMetadataStore {
             .filter(|s| !s.archived)
     }
 
+    /// Returns all non-archived threads whose `folder_paths` is a subset of
+    /// `workspace_paths`, grouped by their `folder_paths`.
+    ///
+    /// Used by the sidebar to discover which per-scope sections to show for
+    /// a multi-folder workspace.
+    pub fn threads_scoped_within<'a>(
+        &'a self,
+        workspace_paths: &PathList,
+    ) -> HashMap<&'a PathList, Vec<&'a ThreadMetadata>> {
+        let mut result: HashMap<&'a PathList, Vec<&'a ThreadMetadata>> = HashMap::default();
+        for (scope, session_ids) in &self.threads_by_paths {
+            // Include only scopes that are proper subsets or equal to workspace_paths.
+            if scope
+                .paths()
+                .iter()
+                .all(|p| workspace_paths.paths().contains(p))
+            {
+                let threads: Vec<&ThreadMetadata> = session_ids
+                    .iter()
+                    .filter_map(|id| self.threads.get(id))
+                    .filter(|t| !t.archived)
+                    .collect();
+                if !threads.is_empty() {
+                    result.insert(scope, threads);
+                }
+            }
+        }
+        result
+    }
+
     fn reload(&mut self, cx: &mut Context<Self>) -> Shared<Task<()>> {
         let db = self.db.clone();
         self.reload_task.take();
