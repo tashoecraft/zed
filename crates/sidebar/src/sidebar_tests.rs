@@ -43,11 +43,13 @@ fn assert_active_thread(sidebar: &Sidebar, session_id: &acp::SessionId, msg: &st
 }
 
 #[track_caller]
-fn assert_active_draft(sidebar: &Sidebar, workspace: &Entity<Workspace>, msg: &str) {
+fn assert_active_draft(sidebar: &Sidebar, workspace: &Entity<Workspace>, cx: &App, msg: &str) {
+    let expected_scope = workspace.read(cx).project_group_key(cx).path_list().clone();
     assert!(
-        matches!(&sidebar.active_entry, Some(ActiveEntry::Draft(ws)) if ws == workspace),
-        "{msg}: expected active_entry to be Draft for workspace {:?}, got {:?}",
+        matches!(&sidebar.active_entry, Some(ActiveEntry::Draft(ws, scope)) if ws == workspace && scope == &expected_scope),
+        "{msg}: expected active_entry to be Draft for workspace {:?} with scope {:?}, got {:?}",
         workspace.entity_id(),
+        expected_scope,
         sidebar.active_entry,
     );
 }
@@ -2619,10 +2621,11 @@ async fn test_new_thread_button_works_after_adding_folder(cx: &mut TestAppContex
 
     // After creating a new thread, the panel should now be in draft
     // state (no messages on the new thread).
-    sidebar.read_with(cx, |sidebar, _cx| {
+    sidebar.read_with(cx, |sidebar, cx| {
         assert_active_draft(
             sidebar,
             &workspace,
+            cx,
             "After creating a new thread active_entry should be Draft",
         );
     });
@@ -3446,10 +3449,11 @@ async fn test_cmd_n_shows_new_thread_entry(cx: &mut TestAppContext) {
         "After Cmd-N the sidebar should show a highlighted Draft entry"
     );
 
-    sidebar.read_with(cx, |sidebar, _cx| {
+    sidebar.read_with(cx, |sidebar, cx| {
         assert_active_draft(
             sidebar,
             &workspace,
+            cx,
             "active_entry should be Draft after Cmd-N",
         );
     });
@@ -3500,10 +3504,11 @@ async fn test_draft_with_server_session_shows_as_draft(cx: &mut TestAppContext) 
     );
 
     let workspace = multi_workspace.read_with(cx, |mw, _cx| mw.workspace().clone());
-    sidebar.read_with(cx, |sidebar, _cx| {
+    sidebar.read_with(cx, |sidebar, cx| {
         assert_active_draft(
             sidebar,
             &workspace,
+            cx,
             "Draft with server session should be Draft, not Thread",
         );
     });
@@ -3618,10 +3623,11 @@ async fn test_cmd_n_shows_new_thread_entry_in_absorbed_worktree(cx: &mut TestApp
              a highlighted Draft entry under the main repo header"
     );
 
-    sidebar.read_with(cx, |sidebar, _cx| {
+    sidebar.read_with(cx, |sidebar, cx| {
         assert_active_draft(
             sidebar,
             &worktree_workspace,
+            cx,
             "active_entry should be Draft after Cmd-N",
         );
     });
@@ -5951,7 +5957,7 @@ async fn test_archive_thread_active_entry_management(cx: &mut TestAppContext) {
     // active_entry should still be a draft on workspace_b (the active one).
     sidebar.read_with(cx, |sidebar, _| {
         assert!(
-            matches!(&sidebar.active_entry, Some(ActiveEntry::Draft(ws)) if ws == &workspace_b),
+            matches!(&sidebar.active_entry, Some(ActiveEntry::Draft(ws, _)) if ws == &workspace_b),
             "expected Draft(workspace_b) after archiving non-active thread, got: {:?}",
             sidebar.active_entry,
         );
@@ -5986,7 +5992,7 @@ async fn test_archive_thread_active_entry_management(cx: &mut TestAppContext) {
     // Should fall back to a draft on the same workspace.
     sidebar.read_with(cx, |sidebar, _| {
         assert!(
-            matches!(&sidebar.active_entry, Some(ActiveEntry::Draft(ws)) if ws == &workspace_b),
+            matches!(&sidebar.active_entry, Some(ActiveEntry::Draft(ws, _)) if ws == &workspace_b),
             "expected Draft(workspace_b) after archiving active thread, got: {:?}",
             sidebar.active_entry,
         );
@@ -6059,7 +6065,7 @@ async fn test_switch_to_workspace_with_archived_thread_shows_draft(cx: &mut Test
 
     sidebar.read_with(cx, |sidebar, _| {
         assert!(
-            matches!(&sidebar.active_entry, Some(ActiveEntry::Draft(ws)) if ws == &workspace_a),
+            matches!(&sidebar.active_entry, Some(ActiveEntry::Draft(ws, _)) if ws == &workspace_a),
             "expected Draft(workspace_a) after switching to workspace with archived thread, got: {:?}",
             sidebar.active_entry,
         );
@@ -6411,10 +6417,11 @@ async fn test_archive_last_thread_on_linked_worktree_with_no_siblings_creates_dr
     );
 
     // The active entry should be a draft on the main workspace.
-    sidebar.read_with(cx, |s, _| {
+    sidebar.read_with(cx, |s, cx| {
         assert_active_draft(
             s,
             &main_workspace,
+            cx,
             "active entry should be a draft on the main workspace",
         );
     });
@@ -7899,7 +7906,7 @@ mod property_test {
         let panel = active_workspace.read(cx).panel::<AgentPanel>(cx).unwrap();
         if panel.read(cx).active_thread_is_draft(cx) {
             anyhow::ensure!(
-                matches!(entry, ActiveEntry::Draft(_)),
+                matches!(entry, ActiveEntry::Draft(..)),
                 "panel shows a draft but active_entry is {:?}",
                 entry,
             );

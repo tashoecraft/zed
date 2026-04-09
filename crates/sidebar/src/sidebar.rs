@@ -121,14 +121,14 @@ enum ActiveEntry {
         session_id: acp::SessionId,
         workspace: Entity<Workspace>,
     },
-    Draft(Entity<Workspace>),
+    Draft(Entity<Workspace>, PathList),
 }
 
 impl ActiveEntry {
     fn workspace(&self) -> &Entity<Workspace> {
         match self {
             ActiveEntry::Thread { workspace, .. } => workspace,
-            ActiveEntry::Draft(workspace) => workspace,
+            ActiveEntry::Draft(workspace, _) => workspace,
         }
     }
 
@@ -142,11 +142,13 @@ impl ActiveEntry {
                 thread.metadata.session_id == *session_id
             }
             (
-                ActiveEntry::Draft(_),
+                ActiveEntry::Draft(_, active_scope),
                 ListEntry::DraftThread {
-                    workspace: None, ..
+                    key,
+                    workspace: None,
+                    ..
                 },
-            ) => true,
+            ) => key.path_list() == active_scope,
             _ => false,
         }
     }
@@ -682,12 +684,21 @@ impl Sidebar {
                         .active_conversation_view()
                         .is_some_and(|cv| cv.read(cx).parent_id(cx).is_none());
                     if is_new_draft {
-                        if let Some(active_workspace) = this
+                        if let Some((active_workspace, scope)) = this
                             .multi_workspace
                             .upgrade()
-                            .map(|mw| mw.read(cx).workspace().clone())
+                            .map(|mw| {
+                                let ws = mw.read(cx).workspace().clone();
+                                let scope = mw
+                                    .read(cx)
+                                    .project_group_key_for_workspace(&ws, cx)
+                                    .path_list()
+                                    .clone();
+                                (ws, scope)
+                            })
                         {
-                            this.active_entry = Some(ActiveEntry::Draft(active_workspace));
+                            this.active_entry =
+                                Some(ActiveEntry::Draft(active_workspace, scope));
                         }
                     }
                     this.observe_draft_editor(cx);
@@ -891,7 +902,18 @@ impl Sidebar {
                             false
                         };
                         if !preserving_thread {
-                            self.active_entry = Some(ActiveEntry::Draft(active_ws.clone()));
+                            let scope = self
+                                .multi_workspace
+                                .upgrade()
+                                .map(|mw| {
+                                    mw.read(cx)
+                                        .project_group_key_for_workspace(active_ws, cx)
+                                        .path_list()
+                                        .clone()
+                                })
+                                .unwrap_or_else(|| workspace_path_list(active_ws, cx));
+                            self.active_entry =
+                                Some(ActiveEntry::Draft(active_ws.clone(), scope));
                         }
                     }
                 } else if let Some(session_id) =
@@ -1222,7 +1244,7 @@ impl Sidebar {
                 }
             } else {
                 let is_draft_for_group = is_active
-                    && matches!(&self.active_entry, Some(ActiveEntry::Draft(ws)) if group_workspaces.contains(ws));
+                    && matches!(&self.active_entry, Some(ActiveEntry::Draft(ws, _)) if group_workspaces.contains(ws));
 
                 project_header_indices.push(entries.len());
                 entries.push(ListEntry::ProjectHeader {
@@ -1241,12 +1263,9 @@ impl Sidebar {
 
                 // Emit a DraftThread entry when the active draft belongs to this group.
                 if is_draft_for_group {
-                    if let Some(ActiveEntry::Draft(draft_ws)) = &self.active_entry {
-                        let ws_worktree_paths = ThreadWorktreePaths::from_project(
-                            draft_ws.read(cx).project().read(cx),
-                            cx,
-                        );
-                        let worktrees = worktree_info_from_thread_paths(&ws_worktree_paths);
+                    if let Some(ActiveEntry::Draft(draft_ws, _)) = &self.active_entry {
+                        let ws_path_list = workspace_path_list(draft_ws, cx);
+                        let worktrees = worktree_info_from_thread_paths(&ws_path_list, &group_key);
                         entries.push(ListEntry::DraftThread {
                             key: group_key.clone(),
                             workspace: None,
@@ -1262,7 +1281,7 @@ impl Sidebar {
                 {
                     let draft_ws_id = if is_draft_for_group {
                         self.active_entry.as_ref().and_then(|e| match e {
-                            ActiveEntry::Draft(ws) => Some(ws.entity_id()),
+                            ActiveEntry::Draft(ws, _) => Some(ws.entity_id()),
                             _ => None,
                         })
                     } else {
@@ -1711,7 +1730,9 @@ impl Sidebar {
                                     cx,
                                 )
                             }) {
-                                this.active_entry = Some(ActiveEntry::Draft(workspace.clone()));
+                                let scope = key.path_list().clone();
+                                this.active_entry =
+                                    Some(ActiveEntry::Draft(workspace.clone(), scope));
                                 if let Some(multi_workspace) = this.multi_workspace.upgrade() {
                                     multi_workspace.update(cx, |multi_workspace, cx| {
                                         multi_workspace.activate(workspace.clone(), window, cx);
@@ -3729,7 +3750,12 @@ impl Sidebar {
             return;
         };
 
-        self.active_entry = Some(ActiveEntry::Draft(workspace.clone()));
+        let scope = multi_workspace
+            .read(cx)
+            .project_group_key_for_workspace(workspace, cx)
+            .path_list()
+            .clone();
+        self.active_entry = Some(ActiveEntry::Draft(workspace.clone(), scope));
 
         multi_workspace.update(cx, |multi_workspace, cx| {
             multi_workspace.activate(workspace.clone(), window, cx);
