@@ -1311,6 +1311,21 @@ impl AgentPanel {
         self.external_thread(None, None, None, None, initial_content, true, window, cx);
     }
 
+    /// Creates a new thread scoped to the given `PathList`.
+    ///
+    /// Called from the sidebar when the user creates a thread from a specific
+    /// project section, bypassing the scope picker.
+    pub fn new_thread_with_scope(
+        &mut self,
+        scope: PathList,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.reset_start_thread_in_to_default(cx);
+        let initial_content = self.take_active_draft_initial_content(cx);
+        self.external_thread(None, None, Some(scope), None, initial_content, true, window, cx);
+    }
+
     fn take_active_draft_initial_content(
         &mut self,
         cx: &mut Context<Self>,
