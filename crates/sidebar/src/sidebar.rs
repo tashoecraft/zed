@@ -535,7 +535,6 @@ impl Render for ScopePickerModal {
                     .hover(|el| el.bg(cx.theme().colors().element_hover))
                     .child(Label::new(label.clone()).size(LabelSize::Small))
                     .on_click({
-                        let scope = scope.clone();
                         let workspace = self.workspace.clone();
                         cx.listener(move |_this, _event, _window, cx| {
                             cx.emit(ScopePickerEvent::Confirmed {
@@ -1079,7 +1078,13 @@ impl Sidebar {
                         } else {
                             false
                         };
-                        if !preserving_thread {
+                        // Preserve an explicitly-scoped draft so that a scope chosen
+                        // from the ScopePickerModal is not clobbered on the next rebuild.
+                        let preserving_draft = matches!(
+                            &self.active_entry,
+                            Some(ActiveEntry::Draft(existing_ws, _)) if existing_ws == active_ws
+                        );
+                        if !preserving_thread && !preserving_draft {
                             let scope = self
                                 .multi_workspace
                                 .upgrade()
@@ -1176,6 +1181,11 @@ impl Sidebar {
                 .collect();
 
             let section_keys = Self::section_scopes_for_group(&group_key, cx);
+            // When multiple scope-sections exist for a group, threads are partitioned
+            // by folder_paths. Using entries_for_main_worktree_path (which indexes by
+            // the combined workspace key) would incorrectly show all group threads in
+            // every section. In the multi-section case we use entries_for_path only.
+            let is_multi_section = section_keys.len() > 1;
 
             for section_key in &section_keys {
                 let label = section_key.display_name();
@@ -1248,20 +1258,27 @@ impl Sidebar {
                     };
 
                     // Main code path: query by section scope via main_worktree_paths.
-                    for row in thread_store
-                        .read(cx)
-                        .entries_for_main_worktree_path(section_key.path_list())
-                        .cloned()
-                    {
-                        if !seen_session_ids.insert(row.session_id.clone()) {
-                            continue;
+                    // For multi-section groups, skip this — entries_for_main_worktree_path
+                    // indexes by the combined workspace key, so it would return threads from
+                    // all scopes into every section. Multi-section groups use entries_for_path
+                    // exclusively to partition threads by their actual folder_paths scope.
+                    if !is_multi_section {
+                        for row in thread_store
+                            .read(cx)
+                            .entries_for_main_worktree_path(section_key.path_list())
+                            .cloned()
+                        {
+                            if !seen_session_ids.insert(row.session_id.clone()) {
+                                continue;
+                            }
+                            let workspace = resolve_workspace(&row);
+                            threads.push(make_thread_entry(row, workspace));
                         }
-                        let workspace = resolve_workspace(&row);
-                        threads.push(make_thread_entry(row, workspace));
                     }
 
                     // Legacy threads did not have `main_worktree_paths` populated, so
                     // they must be queried by their `folder_paths`.
+                    // For multi-section groups, this is also the primary query path.
                     for row in thread_store
                         .read(cx)
                         .entries_for_path(section_key.path_list())
@@ -3998,6 +4015,11 @@ impl Sidebar {
             }
             workspace.focus_panel::<AgentPanel>(window, cx);
         });
+
+        // Ensure the sidebar reflects the new draft immediately. Normally the
+        // multi_workspace.activate call triggers a re-render, but when the
+        // workspace is already active it's a no-op (no notification fires).
+        self.update_entries(cx);
     }
 
     fn show_scope_picker(

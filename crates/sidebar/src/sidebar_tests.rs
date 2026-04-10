@@ -219,6 +219,43 @@ async fn save_named_thread_metadata(
     cx.run_until_parked();
 }
 
+/// Saves a thread scoped to `folder_paths` but belonging to a multi-folder
+/// workspace whose canonical key is `main_worktree_paths`.
+fn save_scoped_thread_metadata(
+    session_id: &str,
+    title: &str,
+    folder_paths: &[&str],
+    main_worktree_paths: &[&str],
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        let folder = PathList::new(
+            &folder_paths
+                .iter()
+                .map(|p| Arc::<Path>::from(Path::new(p)))
+                .collect::<Vec<_>>(),
+        );
+        let main = PathList::new(
+            &main_worktree_paths
+                .iter()
+                .map(|p| Arc::<Path>::from(Path::new(p)))
+                .collect::<Vec<_>>(),
+        );
+        let metadata = ThreadMetadata {
+            session_id: acp::SessionId::new(Arc::from(session_id)),
+            agent_id: agent::ZED_AGENT_ID.clone(),
+            title: SharedString::from(title.to_string()),
+            updated_at: chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 1, 0, 0, 0).unwrap(),
+            created_at: None,
+            folder_paths: folder,
+            main_worktree_paths: main,
+            archived: false,
+        };
+        ThreadMetadataStore::global(cx).update(cx, |store, cx| store.save_manually(metadata, cx));
+    });
+    cx.run_until_parked();
+}
+
 fn save_thread_metadata(
     session_id: acp::SessionId,
     title: SharedString,
@@ -8358,4 +8395,256 @@ async fn test_remote_project_integration_does_not_briefly_render_as_separate_pro
         group_after_update,
         entries_after_update,
     );
+}
+
+// ─── Per-scope section tests ────────────────────────────────────────────────
+
+#[gpui::test]
+async fn test_multi_folder_workspace_individual_scope_thread_shows_own_section(
+    cx: &mut TestAppContext,
+) {
+    // A thread scoped to /project-a in a [/project-a, /project-b] workspace
+    // should appear in its own [project-a] section, not under the combined header.
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        "/",
+        serde_json::json!({ "project-a": {}, "project-b": {} }),
+    )
+    .await;
+    cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+
+    let project =
+        project::Project::test(fs, ["/project-a".as_ref(), "/project-b".as_ref()], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+
+    // Thread with folder_paths = [/project-a], main_worktree_paths = [/project-a, /project-b].
+    save_scoped_thread_metadata(
+        "t-a",
+        "Thread A",
+        &["/project-a"],
+        &["/project-a", "/project-b"],
+        cx,
+    );
+
+    multi_workspace.update_in(cx, |_, _window, cx| cx.notify());
+    cx.run_until_parked();
+
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec!["v [project-a]", "  Thread A",],
+        "individual-scope thread should appear under its own [project-a] section"
+    );
+}
+
+#[gpui::test]
+async fn test_multi_folder_workspace_combined_and_individual_scope_threads(
+    cx: &mut TestAppContext,
+) {
+    // When there are both combined-scope threads and individual-scope threads,
+    // each scope should get its own section.
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        "/",
+        serde_json::json!({ "project-a": {}, "project-b": {} }),
+    )
+    .await;
+    cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+
+    let project =
+        project::Project::test(fs, ["/project-a".as_ref(), "/project-b".as_ref()], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+
+    // Individual-scope thread.
+    save_scoped_thread_metadata(
+        "t-a",
+        "Thread A",
+        &["/project-a"],
+        &["/project-a", "/project-b"],
+        cx,
+    );
+    // Combined-scope thread.
+    save_scoped_thread_metadata(
+        "t-ab",
+        "Thread AB",
+        &["/project-a", "/project-b"],
+        &["/project-a", "/project-b"],
+        cx,
+    );
+
+    multi_workspace.update_in(cx, |_, _window, cx| cx.notify());
+    cx.run_until_parked();
+
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec![
+            "v [project-a]",
+            "  Thread A",
+            "v [project-a, project-b]",
+            "  Thread AB",
+        ],
+        "individual and combined scoped threads should each get their own section"
+    );
+}
+
+#[gpui::test]
+async fn test_multi_folder_workspace_no_scoped_threads_shows_combined_section(
+    cx: &mut TestAppContext,
+) {
+    // When a multi-folder workspace has no threads, a single combined section
+    // should be shown as a fallback — not individual empty sections.
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        "/",
+        serde_json::json!({ "project-a": {}, "project-b": {} }),
+    )
+    .await;
+    cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+
+    let project =
+        project::Project::test(fs, ["/project-a".as_ref(), "/project-b".as_ref()], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+
+    multi_workspace.update_in(cx, |_, _window, cx| cx.notify());
+    cx.run_until_parked();
+
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec!["v [project-a, project-b]"],
+        "empty multi-folder workspace should show combined section, not individual empties"
+    );
+}
+
+#[gpui::test]
+async fn test_scoped_draft_only_marks_matching_section_active(cx: &mut TestAppContext) {
+    // When a draft is created for /project-a scope, only the [project-a] section
+    // header and draft entry should be highlighted — not other sections.
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        "/",
+        serde_json::json!({ "project-a": {}, "project-b": {} }),
+    )
+    .await;
+    cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+
+    let project =
+        project::Project::test(fs, ["/project-a".as_ref(), "/project-b".as_ref()], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+
+    // Seed a thread in each scope so both sections exist.
+    save_scoped_thread_metadata(
+        "t-a",
+        "Thread A",
+        &["/project-a"],
+        &["/project-a", "/project-b"],
+        cx,
+    );
+    save_scoped_thread_metadata(
+        "t-ab",
+        "Thread AB",
+        &["/project-a", "/project-b"],
+        &["/project-a", "/project-b"],
+        cx,
+    );
+
+    multi_workspace.update_in(cx, |_, _window, cx| cx.notify());
+    cx.run_until_parked();
+
+    // Create a draft scoped to /project-a.
+    let workspace = multi_workspace.read_with(cx, |mw, _cx| mw.workspace().clone());
+    let scope_a = PathList::new(&[Arc::<Path>::from(Path::new("/project-a"))]);
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.create_new_thread(&workspace, Some(scope_a.clone()), window, cx);
+    });
+    cx.run_until_parked();
+
+    // The draft entry should appear under [project-a] only.
+    let entries = visible_entries_as_strings(&sidebar, cx);
+    let project_a_pos = entries
+        .iter()
+        .position(|e| e == "v [project-a]")
+        .expect("[project-a] section header should be present");
+    let draft_pos = entries
+        .iter()
+        .position(|e| e.contains("Draft"))
+        .expect("draft entry should be present");
+    assert!(
+        draft_pos == project_a_pos + 1,
+        "draft should immediately follow [project-a] header; entries: {entries:?}"
+    );
+
+    // Verify active_entry has the correct scope.
+    sidebar.read_with(cx, |sidebar, _cx| {
+        assert!(
+            matches!(
+                &sidebar.active_entry,
+                Some(ActiveEntry::Draft(_, scope)) if scope == &scope_a
+            ),
+            "active_entry should be Draft with /project-a scope, got {:?}",
+            sidebar.active_entry
+        );
+    });
+}
+
+#[gpui::test]
+async fn test_single_folder_workspace_unchanged_behavior(cx: &mut TestAppContext) {
+    // Single-folder workspaces should behave exactly as before: one section,
+    // no scope picker on Cmd-N.
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree("/my-project", serde_json::json!({ "src": {} }))
+        .await;
+    cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+
+    let project = project::Project::test(fs, ["/my-project".as_ref()], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+
+    save_scoped_thread_metadata(
+        "t-1",
+        "My Thread",
+        &["/my-project"],
+        &["/my-project"],
+        cx,
+    );
+
+    multi_workspace.update_in(cx, |_, _window, cx| cx.notify());
+    cx.run_until_parked();
+
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec!["v [my-project]", "  My Thread"],
+        "single-folder workspace should show one section"
+    );
+
+    // Cmd-N should create draft immediately (no picker) since only one scope.
+    let workspace = multi_workspace.read_with(cx, |mw, _cx| mw.workspace().clone());
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.create_new_thread(&workspace, None, window, cx);
+    });
+    cx.run_until_parked();
+
+    // scope_picker should be None (picker not shown for single-folder).
+    sidebar.read_with(cx, |sidebar, _cx| {
+        assert!(
+            sidebar.scope_picker.is_none(),
+            "single-folder workspace should not show scope picker"
+        );
+        assert!(
+            matches!(&sidebar.active_entry, Some(ActiveEntry::Draft(..))),
+            "single-folder Cmd-N should immediately create draft"
+        );
+    });
 }
