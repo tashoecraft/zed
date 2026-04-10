@@ -983,6 +983,7 @@ impl Sidebar {
     /// Scopes are sorted: fewest paths first, then lexicographically.
     fn section_scopes_for_group(
         group_key: &ProjectGroupKey,
+        other_group_keys: &[&ProjectGroupKey],
         cx: &App,
     ) -> Vec<ProjectGroupKey> {
         let workspace_paths = group_key.path_list();
@@ -997,6 +998,14 @@ impl Sidebar {
             .threads_scoped_within(workspace_paths)
             .into_keys()
             .cloned()
+            // Exclude scopes that exactly match another group's key: those threads
+            // already have their own first-class workspace section.
+            .filter(|scope| {
+                scope == workspace_paths
+                    || !other_group_keys
+                        .iter()
+                        .any(|k| k.path_list() == scope)
+            })
             .collect();
 
         if scopes.is_empty() {
@@ -1151,6 +1160,44 @@ impl Sidebar {
 
         let groups: Vec<_> = mw.project_groups(cx).collect();
 
+        // Validate the active draft scope: if the workspace's group key changed
+        // (e.g., after AddWorktreeToProject), the preserved scope may no longer
+        // correspond to any section. Reset it to the current full group key so
+        // the DraftThread entry can always be found under a matching section.
+        if let Some(active_ws) = &active_workspace {
+            let needs_scope_reset =
+                if let Some(ActiveEntry::Draft(draft_ws, scope)) = &self.active_entry {
+                    if draft_ws == active_ws {
+                        let current_key =
+                            mw.project_group_key_for_workspace(active_ws, cx);
+                        let other_group_keys: Vec<&ProjectGroupKey> = groups
+                            .iter()
+                            .map(|(k, _)| k)
+                            .filter(|k| *k != &current_key)
+                            .collect();
+                        let section_keys = Self::section_scopes_for_group(
+                            &current_key,
+                            &other_group_keys,
+                            cx,
+                        );
+                        !section_keys.iter().any(|k| k.path_list() == scope)
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+
+            if needs_scope_reset {
+                let current_paths = mw
+                    .project_group_key_for_workspace(active_ws, cx)
+                    .path_list()
+                    .clone();
+                self.active_entry =
+                    Some(ActiveEntry::Draft(active_ws.clone(), current_paths));
+            }
+        }
+
         let mut all_paths: Vec<PathBuf> = groups
             .iter()
             .flat_map(|(key, _)| key.path_list().paths().iter().cloned())
@@ -1180,7 +1227,13 @@ impl Sidebar {
                 .flat_map(|ws| all_thread_infos_for_workspace(ws, cx))
                 .collect();
 
-            let section_keys = Self::section_scopes_for_group(&group_key, cx);
+            let other_group_keys: Vec<&ProjectGroupKey> = groups
+                .iter()
+                .map(|(k, _)| k)
+                .filter(|k| *k != group_key)
+                .collect();
+            let section_keys =
+                Self::section_scopes_for_group(&group_key, &other_group_keys, cx);
             // When multiple scope-sections exist for a group, threads are partitioned
             // by folder_paths. Using entries_for_main_worktree_path (which indexes by
             // the combined workspace key) would incorrectly show all group threads in
@@ -1188,7 +1241,7 @@ impl Sidebar {
             let is_multi_section = section_keys.len() > 1;
 
             for section_key in &section_keys {
-                let label = section_key.display_name();
+                let label = section_key.display_name(&path_detail_map);
 
                 let is_collapsed = self.collapsed_groups.contains(section_key);
                 let should_load_threads = !is_collapsed || !query.is_empty();
@@ -1214,14 +1267,14 @@ impl Sidebar {
                     // match first, then a subset match for threads scoped to individual
                     // roots within a multi-folder workspace.
                     let resolve_workspace = |row: &ThreadMetadata| -> ThreadEntryWorkspace {
-                        if let Some(ws) = workspace_by_path_list.get(&row.folder_paths) {
+                        if let Some(ws) = workspace_by_path_list.get(row.folder_paths()) {
                             return ThreadEntryWorkspace::Open((*ws).clone());
                         }
                         if let Some(ws) = group_workspaces.iter().find(|ws| {
                             let ws_paths = workspace_path_list(ws, cx);
-                            !row.folder_paths.paths().is_empty()
+                            !row.folder_paths().paths().is_empty()
                                 && row
-                                    .folder_paths
+                                    .folder_paths()
                                     .paths()
                                     .iter()
                                     .all(|p| ws_paths.paths().contains(p))
@@ -1229,7 +1282,7 @@ impl Sidebar {
                             return ThreadEntryWorkspace::Open(ws.clone());
                         }
                         ThreadEntryWorkspace::Closed {
-                            folder_paths: row.folder_paths.clone(),
+                            folder_paths: row.folder_paths().clone(),
                             project_group_key: group_key.clone(),
                         }
                     };
@@ -1239,9 +1292,7 @@ impl Sidebar {
                                              workspace: ThreadEntryWorkspace|
                      -> ThreadEntry {
                         let (icon, icon_from_external_svg) = resolve_agent_icon(&row.agent_id);
-                        let worktrees: Vec<WorktreeInfo> =
-                            worktree_info_from_thread_paths(&row.folder_paths, &group_key)
-                                .collect();
+                        let worktrees = worktree_info_from_thread_paths(&row.worktree_paths);
                         ThreadEntry {
                             metadata: row,
                             icon,
@@ -1296,7 +1347,7 @@ impl Sidebar {
                     // worktree), which always produce a single section, so there is no risk of
                     // loading linked worktree threads in the wrong section.
                     let mut linked_worktree_paths = HashSet::new();
-                    for workspace in &group_workspaces {
+                    for workspace in group_workspaces {
                         if workspace.read(cx).visible_worktrees(cx).count() != 1 {
                             continue;
                         }
@@ -1496,13 +1547,16 @@ impl Sidebar {
                     // Emit a DraftThread entry when the active draft belongs to this section.
                     if is_draft_for_section {
                         if let Some(ActiveEntry::Draft(draft_ws, _)) = &self.active_entry {
-                            let ws_path_list = workspace_path_list(draft_ws, cx);
+                            let ws_worktree_paths = ThreadWorktreePaths::from_project(
+                                draft_ws.read(cx).project().read(cx),
+                                cx,
+                            );
                             let worktrees =
-                                worktree_info_from_thread_paths(&ws_path_list, &group_key);
+                                worktree_info_from_thread_paths(&ws_worktree_paths);
                             entries.push(ListEntry::DraftThread {
                                 key: section_key.clone(),
                                 workspace: None,
-                                worktrees: worktrees.collect(),
+                                worktrees,
                             });
                         }
                     }
@@ -1522,17 +1576,22 @@ impl Sidebar {
                             None
                         };
                         let thread_store = ThreadMetadataStore::global(cx);
-                        for ws in &group_workspaces {
+                        for ws in group_workspaces {
                             if Some(ws.entity_id()) == draft_ws_id {
                                 continue;
                             }
-                            let ws_path_list = workspace_path_list(ws, cx);
+                            let ws_worktree_paths = ThreadWorktreePaths::from_project(
+                                ws.read(cx).project().read(cx),
+                                cx,
+                            );
                             let has_linked_worktrees =
-                                worktree_info_from_thread_paths(&ws_path_list, &group_key)
+                                worktree_info_from_thread_paths(&ws_worktree_paths)
+                                    .iter()
                                     .any(|wt| wt.kind == ui::WorktreeKind::Linked);
                             if !has_linked_worktrees {
                                 continue;
                             }
+                            let ws_path_list = workspace_path_list(ws, cx);
                             let store = thread_store.read(cx);
                             let has_threads =
                                 store.entries_for_path(&ws_path_list).next().is_some()
@@ -1543,9 +1602,8 @@ impl Sidebar {
                             if has_threads {
                                 continue;
                             }
-                            let worktrees: Vec<WorktreeInfo> =
-                                worktree_info_from_thread_paths(&ws_path_list, &group_key)
-                                    .collect();
+                            let worktrees =
+                                worktree_info_from_thread_paths(&ws_worktree_paths);
 
                             entries.push(ListEntry::DraftThread {
                                 key: section_key.clone(),
@@ -4049,11 +4107,17 @@ impl Sidebar {
             scope_path_lists.push(combined);
         }
 
+        let scope_path_detail_map: HashMap<PathBuf, usize> = workspace_paths
+            .paths()
+            .iter()
+            .cloned()
+            .zip(std::iter::repeat(0))
+            .collect();
         let scopes: Vec<(SharedString, PathList)> = scope_path_lists
             .into_iter()
             .map(|path_list| {
                 let label = ProjectGroupKey::new(group_key.host(), path_list.clone())
-                    .display_name();
+                    .display_name(&scope_path_detail_map);
                 (label, path_list)
             })
             .collect();
@@ -4094,12 +4158,9 @@ impl Sidebar {
             });
         }
 
-        let focus = self
-            .scope_picker
-            .as_ref()
-            .map(|p| p.focus_handle(cx))
-            .unwrap();
-        window.focus(&focus, cx);
+        if let Some(picker) = &self.scope_picker {
+            window.focus(&picker.focus_handle(cx), cx);
+        }
     }
 
     fn dismiss_scope_picker(&mut self, cx: &mut Context<Self>) {
@@ -4160,7 +4221,7 @@ impl Sidebar {
                         };
                         Some(ProjectGroupKey::new(
                             host,
-                            thread.metadata.folder_paths.clone(),
+                            thread.metadata.folder_paths().clone(),
                         ))
                     }
                     _ => None,

@@ -448,8 +448,11 @@ impl ThreadMetadataStore {
         let thread = std::thread::current();
         let test_name = thread.name().unwrap_or("unknown_test");
         let db_name = format!("THREAD_METADATA_DB_{}", test_name);
-        let db = smol::block_on(db::open_test_db::<ThreadMetadataDb>(&db_name));
-        let thread_store = cx.new(|cx| Self::new(ThreadMetadataDb(db), cx));
+        let db = ThreadMetadataDb(smol::block_on(db::open_test_db::<ThreadMetadataDb>(&db_name)));
+        // Clear any rows that persisted from a previous test case that shared
+        // this DB name (all cases on the same OS thread use the same DB).
+        smol::block_on(db.clear_all()).log_err();
+        let thread_store = cx.new(|cx| Self::new(db, cx));
         cx.set_global(GlobalThreadMetadataStore(thread_store));
     }
 
@@ -1193,6 +1196,14 @@ impl ThreadMetadataDb {
         .await
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn clear_all(&self) -> anyhow::Result<()> {
+        self.write(move |conn| {
+            Statement::prepare(conn, "DELETE FROM sidebar_threads")?.exec()
+        })
+        .await
+    }
+
     /// Delete metadata for a single thread.
     pub async fn delete(&self, session_id: acp::SessionId) -> anyhow::Result<()> {
         let id = session_id.0.clone();
@@ -1515,10 +1526,13 @@ mod tests {
         .await
         .unwrap();
 
-        cx.update(|cx| {
+        cx.update(move |cx| {
             let settings_store = settings::SettingsStore::test(cx);
             cx.set_global(settings_store);
-            ThreadMetadataStore::init_global(cx);
+            // Bypass init_global (which clears the DB before loading) so we can
+            // verify that a store loads pre-existing rows on construction.
+            let thread_store = cx.new(|cx| ThreadMetadataStore::new(db, cx));
+            cx.set_global(GlobalThreadMetadataStore(thread_store));
         });
 
         cx.run_until_parked();
