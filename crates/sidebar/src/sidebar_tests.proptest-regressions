@@ -5,3 +5,24 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc f6838b003321844cea9a42f6b298cec476323170582b85e791974364ab9c73b4 # shrinks to TestSidebarInvariantsArgs = TestSidebarInvariantsArgs { __seed: 7612979970602590874, raw_operations: [16, 29] }
+cc 0d1a2d2edee6930281081363657d293640e4da1d64ac2f901c1bbd969616604a # shrinks to TestSidebarInvariantsArgs = TestSidebarInvariantsArgs { __seed: 16082084429952231034, raw_operations: [44] }
+cc b768c06bc4ca21dd07a6c7e76a067f690031b680c9b50e8b1271ad5531ccc86c # shrinks to TestSidebarInvariantsArgs = TestSidebarInvariantsArgs { __seed: 16247765945006262395, raw_operations: [20] }
+cc fbe217d745e4fba1024b804b89cc22e7cba8880c1bdd4e06c507c0340c9c602c # shrinks to TestSidebarInvariantsArgs = TestSidebarInvariantsArgs { __seed: 2108775913632492413, raw_operations: [92] }
+cc 29adccb83b41bb511d2a975240f9236dce1153620b069795fba761f7239628f3 # shrinks to TestSidebarInvariantsArgs = TestSidebarInvariantsArgs { __seed: 843124065528017875, raw_operations: [116] }
+cc 72ea1f5e5554ae6d110be60c489fed2503f7b7372796f2ff3c5b224526aeeb86 # shrinks to TestSidebarInvariantsArgs = TestSidebarInvariantsArgs { __seed: 11636279290352946930, raw_operations: [212] }
+cc 8ca263df92102ad206c055740f18354472dedd8fe7f7112d32b60a47417587f6 # shrinks to TestSidebarInvariantsArgs = TestSidebarInvariantsArgs { __seed: 14407326657428376583, raw_operations: [116] }
+cc a2dea291d4e5dcee5870cc79df1963c1bfbbce1cb8fbdd944903e1511c4d9500 # shrinks to TestSidebarInvariantsArgs = TestSidebarInvariantsArgs { __seed: 2878152570200556501, raw_operations: [212] }
+cc ce5abffeb3ff60df141ed5228d4bce5684244e9426494d440885000338fa9e76 # shrinks to TestSidebarInvariantsArgs = TestSidebarInvariantsArgs { __seed: 18134282880641807162, raw_operations: [20] }
+cc 8b561b13ba6af163889c2cc57e9b48c2332f1eb93acc7859f1511898238e00f2 # shrinks to TestSidebarInvariantsArgs = TestSidebarInvariantsArgs { __seed: 3872620916939796600, raw_operations: [116] }
+cc 25ffe74ddabc490e37a2cda3be55559b4e3a2170664a2f712eb35a64fd8abae6 # shrinks to TestSidebarInvariantsArgs = TestSidebarInvariantsArgs { __seed: 11877946582786306239, raw_operations: [236] }
+cc 4a93ffb4e2e5d4a9a0a14867b2133523adb8118a3f8b2362ff42300e3c54174e # shrinks to TestSidebarInvariantsArgs = TestSidebarInvariantsArgs { __seed: 7788925298320150643, raw_operations: [44] }
+cc 66309ba96232ceeaa48aae03ec1036b3df384951ab32cbfcaa34981b6f832f26 # shrinks to TestSidebarInvariantsArgs = TestSidebarInvariantsArgs { __seed: 13679303411421920058, raw_operations: [140] }
+cc 3c6ff84bec7b54745a151ce405a28e63cdbc43808bfaacbb0654112e40342ca1 # shrinks to TestSidebarInvariantsArgs = TestSidebarInvariantsArgs { __seed: 7617291449847273341, raw_operations: [164] }
+cc 231c745651bd9b156cee4167e64a66be107c5a99b44af6b8c7ae6b487899c9e1 # shrinks to TestSidebarInvariantsArgs = TestSidebarInvariantsArgs { __seed: 13183252595795601508, raw_operations: [140] }
+cc 4b939175647f1f7ff0bc80a97775a356dd70b49b3b2387c67f8275632bf16e5f # shrinks to TestSidebarInvariantsArgs = TestSidebarInvariantsArgs { __seed: 2402455766974785784, raw_operations: [68] }
+cc 3d8d76870ac7bdc1117666f3c1e988beda70b5114d56e383ad741f69c683d71e # shrinks to TestSidebarInvariantsArgs = TestSidebarInvariantsArgs { __seed: 10058215392343531569, raw_operations: [177, 208] }
+cc c4e8b47b1ecf9c4e1c31c68c762c05f091d2ec319d45be4f11f448533a424cc1 # shrinks to TestSidebarInvariantsArgs = TestSidebarInvariantsArgs { __seed: 17466185907132608698, raw_operations: [68] }
+cc a30370ff9f54de99d56b8e2253166540af6a6498af48372649af92796aee1fce # shrinks to TestSidebarInvariantsArgs = TestSidebarInvariantsArgs { __seed: 16460201458994218448, raw_operations: [129, 64] }
+cc 8624e2e2b22a92c0c32e5fbde24991f3669e9e7930a6754ead97a0bdef9bb15e # shrinks to TestSidebarInvariantsArgs = TestSidebarInvariantsArgs { __seed: 15933982596903666651, raw_operations: [140] }
+cc 2f4033aa9b1c3d85454e33c0150cedc958a7f69fde7295940e9338ee8b0134d6 # shrinks to TestSidebarInvariantsArgs = TestSidebarInvariantsArgs { __seed: 15464982044055314502, raw_operations: [92, 68] }
+cc 25e60c9a6ca9a9f689ab14e561a2d4f4d74f989d56d3533a91dcae200fd79e7a # shrinks to TestSidebarInvariantsArgs = TestSidebarInvariantsArgs { __seed: 17696839299506086766, raw_operations: [236] }

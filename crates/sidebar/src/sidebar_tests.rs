@@ -225,32 +225,25 @@ fn save_scoped_thread_metadata(
     session_id: &str,
     title: &str,
     folder_paths: &[&str],
-    main_worktree_paths: &[&str],
     cx: &mut TestAppContext,
 ) {
+    let paths = PathList::new(
+        &folder_paths
+            .iter()
+            .map(|p| Arc::<Path>::from(Path::new(p)))
+            .collect::<Vec<_>>(),
+    );
+    let metadata = ThreadMetadata {
+        session_id: acp::SessionId::new(Arc::from(session_id)),
+        agent_id: agent::ZED_AGENT_ID.clone(),
+        title: SharedString::from(title.to_string()),
+        updated_at: chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 1, 0, 0, 0).unwrap(),
+        created_at: None,
+        worktree_paths: ThreadWorktreePaths::from_folder_paths(&paths),
+        archived: false,
+        remote_connection: None,
+    };
     cx.update(|cx| {
-        let folder = PathList::new(
-            &folder_paths
-                .iter()
-                .map(|p| Arc::<Path>::from(Path::new(p)))
-                .collect::<Vec<_>>(),
-        );
-        let main = PathList::new(
-            &main_worktree_paths
-                .iter()
-                .map(|p| Arc::<Path>::from(Path::new(p)))
-                .collect::<Vec<_>>(),
-        );
-        let metadata = ThreadMetadata {
-            session_id: acp::SessionId::new(Arc::from(session_id)),
-            agent_id: agent::ZED_AGENT_ID.clone(),
-            title: SharedString::from(title.to_string()),
-            updated_at: chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 1, 0, 0, 0).unwrap(),
-            created_at: None,
-            folder_paths: folder,
-            main_worktree_paths: main,
-            archived: false,
-        };
         ThreadMetadataStore::global(cx).update(cx, |store, cx| store.save_manually(metadata, cx));
     });
     cx.run_until_parked();
@@ -8421,13 +8414,7 @@ async fn test_multi_folder_workspace_individual_scope_thread_shows_own_section(
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     // Thread with folder_paths = [/project-a], main_worktree_paths = [/project-a, /project-b].
-    save_scoped_thread_metadata(
-        "t-a",
-        "Thread A",
-        &["/project-a"],
-        &["/project-a", "/project-b"],
-        cx,
-    );
+    save_scoped_thread_metadata("t-a", "Thread A", &["/project-a"], cx);
 
     multi_workspace.update_in(cx, |_, _window, cx| cx.notify());
     cx.run_until_parked();
@@ -8461,21 +8448,9 @@ async fn test_multi_folder_workspace_combined_and_individual_scope_threads(
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     // Individual-scope thread.
-    save_scoped_thread_metadata(
-        "t-a",
-        "Thread A",
-        &["/project-a"],
-        &["/project-a", "/project-b"],
-        cx,
-    );
+    save_scoped_thread_metadata("t-a", "Thread A", &["/project-a"], cx);
     // Combined-scope thread.
-    save_scoped_thread_metadata(
-        "t-ab",
-        "Thread AB",
-        &["/project-a", "/project-b"],
-        &["/project-a", "/project-b"],
-        cx,
-    );
+    save_scoped_thread_metadata("t-ab", "Thread AB", &["/project-a", "/project-b"], cx);
 
     multi_workspace.update_in(cx, |_, _window, cx| cx.notify());
     cx.run_until_parked();
@@ -8543,20 +8518,8 @@ async fn test_scoped_draft_only_marks_matching_section_active(cx: &mut TestAppCo
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     // Seed a thread in each scope so both sections exist.
-    save_scoped_thread_metadata(
-        "t-a",
-        "Thread A",
-        &["/project-a"],
-        &["/project-a", "/project-b"],
-        cx,
-    );
-    save_scoped_thread_metadata(
-        "t-ab",
-        "Thread AB",
-        &["/project-a", "/project-b"],
-        &["/project-a", "/project-b"],
-        cx,
-    );
+    save_scoped_thread_metadata("t-a", "Thread A", &["/project-a"], cx);
+    save_scoped_thread_metadata("t-ab", "Thread AB", &["/project-a", "/project-b"], cx);
 
     multi_workspace.update_in(cx, |_, _window, cx| cx.notify());
     cx.run_until_parked();
@@ -8612,13 +8575,7 @@ async fn test_single_folder_workspace_unchanged_behavior(cx: &mut TestAppContext
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
-    save_scoped_thread_metadata(
-        "t-1",
-        "My Thread",
-        &["/my-project"],
-        &["/my-project"],
-        cx,
-    );
+    save_scoped_thread_metadata("t-1", "My Thread", &["/my-project"], cx);
 
     multi_workspace.update_in(cx, |_, _window, cx| cx.notify());
     cx.run_until_parked();
