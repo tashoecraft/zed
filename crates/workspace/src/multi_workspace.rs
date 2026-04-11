@@ -972,6 +972,32 @@ impl MultiWorkspace {
             .cloned()
     }
 
+    /// Finds a workspace whose root paths are a superset of `path_list`.
+    ///
+    /// Tries an exact match first so a standalone `{project-a}` workspace
+    /// is preferred over a multi-folder workspace that also contains it.
+    pub fn workspace_containing_paths(
+        &self,
+        path_list: &PathList,
+        host: Option<&RemoteConnectionOptions>,
+        cx: &App,
+    ) -> Option<Entity<Workspace>> {
+        if let Some(ws) = self.workspace_for_paths(path_list, host, cx) {
+            return Some(ws);
+        }
+        self.workspaces
+            .iter()
+            .find(|ws| {
+                let key = ws.read(cx).project_group_key(cx);
+                key.host().as_ref() == host
+                    && path_list
+                        .paths()
+                        .iter()
+                        .all(|p| key.path_list().paths().contains(p))
+            })
+            .cloned()
+    }
+
     /// Finds an existing workspace whose paths match, or creates a new one.
     ///
     /// For local projects (`host` is `None`), this delegates to

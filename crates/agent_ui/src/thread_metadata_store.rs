@@ -448,8 +448,11 @@ impl ThreadMetadataStore {
         let thread = std::thread::current();
         let test_name = thread.name().unwrap_or("unknown_test");
         let db_name = format!("THREAD_METADATA_DB_{}", test_name);
-        let db = smol::block_on(db::open_test_db::<ThreadMetadataDb>(&db_name));
-        let thread_store = cx.new(|cx| Self::new(ThreadMetadataDb(db), cx));
+        let db = ThreadMetadataDb(smol::block_on(db::open_test_db::<ThreadMetadataDb>(&db_name)));
+        // Clear any rows that persisted from a previous test case that shared
+        // this DB name (all cases on the same OS thread use the same DB).
+        smol::block_on(db.clear_all()).log_err();
+        let thread_store = cx.new(|cx| Self::new(db, cx));
         cx.set_global(GlobalThreadMetadataStore(thread_store));
     }
 
@@ -512,6 +515,36 @@ impl ThreadMetadataStore {
             .flatten()
             .filter_map(|s| self.threads.get(s))
             .filter(|s| !s.archived)
+    }
+
+    /// Returns all non-archived threads whose `folder_paths` is a subset of
+    /// `workspace_paths`, grouped by their `folder_paths`.
+    ///
+    /// Used by the sidebar to discover which per-scope sections to show for
+    /// a multi-folder workspace.
+    pub fn threads_scoped_within<'a>(
+        &'a self,
+        workspace_paths: &PathList,
+    ) -> HashMap<&'a PathList, Vec<&'a ThreadMetadata>> {
+        let mut result: HashMap<&'a PathList, Vec<&'a ThreadMetadata>> = HashMap::default();
+        for (scope, session_ids) in &self.threads_by_paths {
+            // Include only scopes that are proper subsets or equal to workspace_paths.
+            if scope
+                .paths()
+                .iter()
+                .all(|p| workspace_paths.paths().contains(p))
+            {
+                let threads: Vec<&ThreadMetadata> = session_ids
+                    .iter()
+                    .filter_map(|id| self.threads.get(id))
+                    .filter(|t| !t.archived)
+                    .collect();
+                if !threads.is_empty() {
+                    result.insert(scope, threads);
+                }
+            }
+        }
+        result
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) -> Shared<Task<()>> {
@@ -1163,6 +1196,14 @@ impl ThreadMetadataDb {
         .await
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn clear_all(&self) -> anyhow::Result<()> {
+        self.write(move |conn| {
+            Statement::prepare(conn, "DELETE FROM sidebar_threads")?.exec()
+        })
+        .await
+    }
+
     /// Delete metadata for a single thread.
     pub async fn delete(&self, session_id: acp::SessionId) -> anyhow::Result<()> {
         let id = session_id.0.clone();
@@ -1485,10 +1526,13 @@ mod tests {
         .await
         .unwrap();
 
-        cx.update(|cx| {
+        cx.update(move |cx| {
             let settings_store = settings::SettingsStore::test(cx);
             cx.set_global(settings_store);
-            ThreadMetadataStore::init_global(cx);
+            // Bypass init_global (which clears the DB before loading) so we can
+            // verify that a store loads pre-existing rows on construction.
+            let thread_store = cx.new(|cx| ThreadMetadataStore::new(db, cx));
+            cx.set_global(GlobalThreadMetadataStore(thread_store));
         });
 
         cx.run_until_parked();
