@@ -742,6 +742,9 @@ pub trait GitRepository: Send + Sync {
 
     fn branches(&self) -> BoxFuture<'_, Result<Vec<Branch>>>;
 
+    // [fork] compare with branch
+    fn recent_branches(&self, limit: usize) -> BoxFuture<'_, Result<Vec<SharedString>>>;
+
     fn change_branch(&self, name: String) -> BoxFuture<'_, Result<()>>;
     fn create_branch(&self, name: String, base_branch: Option<String>)
     -> BoxFuture<'_, Result<()>>;
@@ -1002,6 +1005,27 @@ pub struct RealGitRepository {
     any_git_binary_help_output: Arc<Mutex<Option<SharedString>>>,
     executor: BackgroundExecutor,
     is_trusted: Arc<AtomicBool>,
+}
+
+// [fork] compare with branch
+/// Parses `git reflog --pretty=format:%gs` output into a deduplicated list of
+/// recently checked-out branch names, preserving first-seen order.
+pub(crate) fn parse_reflog_checkout_branches(output: &str) -> Vec<SharedString> {
+    let mut seen = std::collections::HashSet::new();
+    output
+        .lines()
+        .filter_map(|line| {
+            let rest = line.strip_prefix("checkout: moving from ")?;
+            let to_pos = rest.rfind(" to ")?;
+            let branch_name = &rest[to_pos + 4..];
+            let branch: SharedString = branch_name.to_owned().into();
+            if seen.insert(branch.clone()) {
+                Some(branch)
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 impl RealGitRepository {
@@ -1691,6 +1715,36 @@ impl GitRepository for RealGitRepository {
                 }
 
                 Ok(branches)
+            })
+            .boxed()
+    }
+
+    // [fork] compare with branch
+    fn recent_branches(&self, limit: usize) -> BoxFuture<'_, Result<Vec<SharedString>>> {
+        let git_binary = self.git_binary();
+        self.executor
+            .spawn(async move {
+                let git = match git_binary {
+                    Ok(git) => git,
+                    Err(_) => return Ok(vec![]),
+                };
+                let limit_arg = format!("-{}", limit.max(1));
+                let output = git
+                    .build_command(&[
+                        "reflog",
+                        "show",
+                        "HEAD",
+                        "--pretty=format:%gs",
+                        &limit_arg,
+                    ])
+                    .output()
+                    .await;
+                let output = match output {
+                    Ok(output) if output.status.success() => output,
+                    _ => return Ok(vec![]),
+                };
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                Ok(parse_reflog_checkout_branches(&stdout))
             })
             .boxed()
     }
@@ -4459,5 +4513,69 @@ mod tests {
                 })
                 .boxed()
         }
+    }
+
+    // [fork] compare with branch
+    #[test]
+    fn test_parse_reflog_checkout_branches_empty() {
+        assert!(parse_reflog_checkout_branches("").is_empty());
+    }
+
+    #[test]
+    fn test_parse_reflog_checkout_branches_basic() {
+        let input = "checkout: moving from main to feature/foo\n\
+                     checkout: moving from feature/foo to fix/bar";
+        let result = parse_reflog_checkout_branches(input);
+        assert_eq!(
+            result,
+            vec![
+                SharedString::from("feature/foo"),
+                SharedString::from("fix/bar"),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_reflog_checkout_branches_deduplication() {
+        let input = "checkout: moving from main to feature/foo\n\
+                     checkout: moving from feature/foo to main\n\
+                     checkout: moving from main to feature/foo";
+        let result = parse_reflog_checkout_branches(input);
+        // feature/foo appears first; main appears second; second feature/foo is dropped
+        assert_eq!(
+            result,
+            vec![
+                SharedString::from("feature/foo"),
+                SharedString::from("main"),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_reflog_checkout_branches_ignores_non_checkout_entries() {
+        let input = "rebase (start): checkout origin/main\n\
+                     merge feature/foo: Merge made by the 'ort' strategy.\n\
+                     checkout: moving from main to feature/slash/name\n\
+                     commit: add thing";
+        let result = parse_reflog_checkout_branches(input);
+        assert_eq!(result, vec![SharedString::from("feature/slash/name")]);
+    }
+
+    #[test]
+    fn test_parse_reflog_checkout_branches_branch_names_with_slashes() {
+        let input = "checkout: moving from develop to feature/my-feature/sub-task";
+        let result = parse_reflog_checkout_branches(input);
+        assert_eq!(
+            result,
+            vec![SharedString::from("feature/my-feature/sub-task")]
+        );
+    }
+
+    #[test]
+    fn test_parse_reflog_checkout_branches_limit_one_line() {
+        // limit is applied by git before we parse; feed a single line to simulate limit=1
+        let input = "checkout: moving from main to topic";
+        let result = parse_reflog_checkout_branches(input);
+        assert_eq!(result, vec![SharedString::from("topic")]);
     }
 }

@@ -5984,6 +5984,21 @@ impl Repository {
         })
     }
 
+    // [fork] compare with branch
+    pub fn recent_branches(
+        &mut self,
+        limit: usize,
+    ) -> oneshot::Receiver<Result<Vec<SharedString>>> {
+        self.send_job(None, move |repo, _| async move {
+            match repo {
+                RepositoryState::Local(LocalRepositoryState { backend, .. }) => {
+                    backend.recent_branches(limit).await
+                }
+                RepositoryState::Remote(..) => Ok(vec![]),
+            }
+        })
+    }
+
     /// If this is a linked worktree (*NOT* the main checkout of a repository),
     /// returns the pathed for the linked worktree.
     ///

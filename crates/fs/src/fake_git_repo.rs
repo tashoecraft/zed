@@ -466,6 +466,11 @@ impl GitRepository for FakeGitRepository {
         })
     }
 
+    // [fork] compare with branch
+    fn recent_branches(&self, _limit: usize) -> BoxFuture<'_, Result<Vec<SharedString>>> {
+        async move { Ok(vec![]) }.boxed()
+    }
+
     fn worktrees(&self) -> BoxFuture<'_, Result<Vec<Worktree>>> {
         let fs = self.fs.clone();
         let common_dir_path = self.common_dir_path.clone();

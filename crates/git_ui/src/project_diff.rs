@@ -23,6 +23,8 @@ use gpui::{
     Action, AnyElement, App, AppContext as _, AsyncWindowContext, Entity, EventEmitter,
     FocusHandle, Focusable, Render, Subscription, Task, WeakEntity, actions,
 };
+use schemars::JsonSchema;
+use serde::Deserialize;
 use language::{Anchor, Buffer, BufferId, Capability, OffsetRangeExt};
 use multi_buffer::{MultiBuffer, PathKey};
 use project::{
@@ -62,8 +64,19 @@ actions!(
         /// Opens a new agent thread with the branch diff for review.
         ReviewDiff,
         LeaderAndFollower,
+        // [fork] compare with branch
+        /// Opens the branch picker to select a base branch for comparison.
+        OpenBranchDiffPicker,
     ]
 );
+
+// [fork] compare with branch
+/// Shows the diff between the working directory and a specific branch.
+#[derive(Clone, PartialEq, Deserialize, JsonSchema, Action)]
+#[action(namespace = git)]
+pub struct BranchDiffWithBase {
+    pub base_ref: SharedString,
+}
 
 pub struct ProjectDiff {
     project: Entity<Project>,
@@ -97,6 +110,9 @@ impl ProjectDiff {
         workspace.register_action(|workspace, _: &Add, window, cx| {
             Self::deploy(workspace, &Diff, window, cx);
         });
+        // [fork] compare with branch
+        workspace.register_action(Self::deploy_branch_diff_with_base);
+        workspace.register_action(Self::deploy_open_branch_diff_picker);
         workspace::register_serializable_item::<ProjectDiff>(cx);
     }
 
@@ -142,6 +158,62 @@ impl ProjectDiff {
                 anyhow::Ok(())
             })
             .detach_and_notify_err(workspace_weak, window, cx);
+    }
+
+    // [fork] compare with branch
+    fn deploy_branch_diff_with_base(
+        workspace: &mut Workspace,
+        action: &BranchDiffWithBase,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        let base_ref = action.base_ref.clone();
+        let active_repo = workspace.project().read(cx).active_repository(cx);
+
+        let existing = workspace.items_of_type::<Self>(cx).find(|item| {
+            let item = item.read(cx);
+            let DiffBase::Merge { base_ref: existing_base } = item.diff_base(cx) else {
+                return false;
+            };
+            if existing_base != &base_ref {
+                return false;
+            }
+            match (&active_repo, item.branch_diff.read(cx).repo()) {
+                (Some(active), Some(current)) => current.read(cx).id == active.read(cx).id,
+                (None, _) => true,
+                _ => false,
+            }
+        });
+
+        if let Some(existing) = existing {
+            workspace.activate_item(&existing, true, true, window, cx);
+            return;
+        }
+
+        let workspace_handle = cx.entity();
+        let project = workspace.project().clone();
+        let project_diff = cx.new(|cx| {
+            let branch_diff = cx.new(|cx| {
+                branch_diff::BranchDiff::new(
+                    DiffBase::Merge { base_ref },
+                    project.clone(),
+                    window,
+                    cx,
+                )
+            });
+            Self::new_impl(branch_diff, project, workspace_handle, window, cx)
+        });
+        workspace.add_item_to_active_pane(Box::new(project_diff), None, true, window, cx);
+    }
+
+    // [fork] compare with branch
+    fn deploy_open_branch_diff_picker(
+        workspace: &mut Workspace,
+        _: &OpenBranchDiffPicker,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        crate::branch_picker::open_branch_diff_picker(workspace, window, cx);
     }
 
     fn review_diff(&mut self, _: &ReviewDiff, window: &mut Window, cx: &mut Context<Self>) {

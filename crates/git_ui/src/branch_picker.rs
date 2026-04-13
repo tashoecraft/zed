@@ -73,6 +73,18 @@ pub fn open(
     })
 }
 
+// [fork] compare with branch
+pub fn open_branch_diff_picker(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let repo = workspace.project().read(cx).active_repository(cx);
+    workspace.toggle_modal(window, cx, |window, cx| {
+        BaseBranchPicker::new(repo, window, cx)
+    });
+}
+
 pub fn popover(
     workspace: WeakEntity<Workspace>,
     modal_style: bool,
@@ -1305,6 +1317,335 @@ impl PickerDelegate for BranchListDelegate {
     }
 }
 
+// ── [fork] compare with branch ─────────────────────────────────────────────
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Section {
+    Recent,
+    Local,
+    Remote,
+}
+
+#[derive(Clone, Debug)]
+enum BaseBranchEntry {
+    SectionHeader {
+        title: SharedString,
+        section: Section,
+        is_open: bool,
+    },
+    Branch {
+        branch: Branch,
+    },
+}
+
+pub struct BaseBranchPickerDelegate {
+    all_branches: Vec<Branch>,
+    recent_ref_names: Vec<SharedString>,
+    recent_open: bool,
+    local_open: bool,
+    remote_open: bool,
+    matches: Vec<BaseBranchEntry>,
+    selected_index: usize,
+    last_query: String,
+    _load_task: Task<()>,
+}
+
+impl BaseBranchPickerDelegate {
+    fn new(
+        repo: Option<Entity<Repository>>,
+        window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) -> Self {
+        let branches_rx = repo.as_ref().map(|r| r.update(cx, |r, _| r.branches()));
+        let recent_rx = repo
+            .as_ref()
+            .map(|r| r.update(cx, |r, _| r.recent_branches(20)));
+
+        let load_task = cx.spawn_in(window, async move |picker, cx| {
+            let all_branches = match branches_rx {
+                Some(rx) => rx.await.ok().and_then(|r| r.ok()).unwrap_or_default(),
+                None => vec![],
+            };
+            let recent_ref_names = match recent_rx {
+                Some(rx) => rx.await.ok().and_then(|r| r.ok()).unwrap_or_default(),
+                None => vec![],
+            };
+            let _ = picker.update_in(cx, |picker, window, cx| {
+                picker.delegate.all_branches = all_branches;
+                // If no recent checkouts are found, open Local by default instead.
+                if recent_ref_names.is_empty() {
+                    picker.delegate.recent_open = false;
+                    picker.delegate.local_open = true;
+                }
+                picker.delegate.recent_ref_names = recent_ref_names;
+                picker.refresh(window, cx);
+            });
+        });
+
+        Self {
+            all_branches: vec![],
+            recent_ref_names: vec![],
+            recent_open: true,
+            local_open: false,
+            remote_open: false,
+            matches: vec![],
+            selected_index: 0,
+            last_query: String::new(),
+            _load_task: load_task,
+        }
+    }
+
+    pub(crate) fn rebuild_matches(&mut self, query: &str) {
+        if !query.is_empty() {
+            let query_lower = query.to_lowercase();
+            self.matches = self
+                .all_branches
+                .iter()
+                .filter(|b| b.name().to_lowercase().contains(&query_lower))
+                .map(|b| BaseBranchEntry::Branch { branch: b.clone() })
+                .collect();
+            return;
+        }
+
+        let recent_names: HashSet<&str> =
+            self.recent_ref_names.iter().map(|s| s.as_ref()).collect();
+
+        let mut matches = Vec::new();
+
+        matches.push(BaseBranchEntry::SectionHeader {
+            title: "Recent".into(),
+            section: Section::Recent,
+            is_open: self.recent_open,
+        });
+        if self.recent_open {
+            for ref_name in &self.recent_ref_names {
+                if let Some(branch) = self
+                    .all_branches
+                    .iter()
+                    .find(|b| b.name() == ref_name.as_ref())
+                {
+                    matches.push(BaseBranchEntry::Branch {
+                        branch: branch.clone(),
+                    });
+                }
+            }
+        }
+
+        matches.push(BaseBranchEntry::SectionHeader {
+            title: "Local".into(),
+            section: Section::Local,
+            is_open: self.local_open,
+        });
+        if self.local_open {
+            let mut local: Vec<&Branch> = self
+                .all_branches
+                .iter()
+                .filter(|b| !b.is_remote() && !recent_names.contains(b.name()))
+                .collect();
+            local.sort_by_key(|b| {
+                b.most_recent_commit
+                    .as_ref()
+                    .map_or(i64::MAX, |c| -c.commit_timestamp)
+            });
+            for branch in local {
+                matches.push(BaseBranchEntry::Branch {
+                    branch: branch.clone(),
+                });
+            }
+        }
+
+        matches.push(BaseBranchEntry::SectionHeader {
+            title: "Remote".into(),
+            section: Section::Remote,
+            is_open: self.remote_open,
+        });
+        if self.remote_open {
+            let mut remotes: Vec<&Branch> = self
+                .all_branches
+                .iter()
+                .filter(|b| b.is_remote() && !recent_names.contains(b.name()))
+                .collect();
+            remotes.sort_by_key(|b| b.name().to_owned());
+            for branch in remotes {
+                matches.push(BaseBranchEntry::Branch {
+                    branch: branch.clone(),
+                });
+            }
+        }
+
+        self.matches = matches;
+    }
+}
+
+impl PickerDelegate for BaseBranchPickerDelegate {
+    type ListItem = ListItem;
+
+    fn placeholder_text(&self, _: &mut Window, _: &mut App) -> Arc<str> {
+        "Compare with branch…".into()
+    }
+
+    fn match_count(&self) -> usize {
+        self.matches.len()
+    }
+
+    fn selected_index(&self) -> usize {
+        self.selected_index
+    }
+
+    fn set_selected_index(
+        &mut self,
+        ix: usize,
+        _: &mut Window,
+        _: &mut Context<Picker<Self>>,
+    ) {
+        self.selected_index = ix;
+    }
+
+    fn update_matches(
+        &mut self,
+        query: String,
+        _: &mut Window,
+        _: &mut Context<Picker<Self>>,
+    ) -> Task<()> {
+        self.rebuild_matches(&query);
+        self.last_query = query;
+        if !self.matches.is_empty() {
+            self.selected_index = self.selected_index.min(self.matches.len() - 1);
+        }
+        Task::ready(())
+    }
+
+    fn confirm(
+        &mut self,
+        _secondary: bool,
+        window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) {
+        let Some(entry) = self.matches.get(self.selected_index).cloned() else {
+            return;
+        };
+        match entry {
+            BaseBranchEntry::SectionHeader { section, .. } => {
+                match section {
+                    Section::Recent => self.recent_open = !self.recent_open,
+                    Section::Local => self.local_open = !self.local_open,
+                    Section::Remote => self.remote_open = !self.remote_open,
+                }
+                let query = self.last_query.clone();
+                self.rebuild_matches(&query);
+                self.selected_index =
+                    self.selected_index.min(self.matches.len().saturating_sub(1));
+                cx.notify();
+            }
+            BaseBranchEntry::Branch { branch } => {
+                let base_ref: SharedString = branch.name().to_owned().into();
+                window.dispatch_action(
+                    crate::project_diff::BranchDiffWithBase { base_ref }.boxed_clone(),
+                    cx,
+                );
+                cx.emit(DismissEvent);
+            }
+        }
+    }
+
+    fn dismissed(&mut self, _: &mut Window, cx: &mut Context<Picker<Self>>) {
+        cx.emit(DismissEvent);
+    }
+
+    fn render_match(
+        &self,
+        ix: usize,
+        selected: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Picker<Self>>,
+    ) -> Option<Self::ListItem> {
+        let entry = self.matches.get(ix)?;
+        match entry {
+            BaseBranchEntry::SectionHeader { title, is_open, .. } => {
+                let icon = if *is_open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                };
+                Some(
+                    ListItem::new(("base-branch-section", ix))
+                        .inset(true)
+                        .toggle_state(selected)
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .child(
+                                    Icon::new(icon)
+                                        .size(IconSize::XSmall)
+                                        .color(Color::Muted),
+                                )
+                                .child(Label::new(title.clone()).color(Color::Muted)),
+                        ),
+                )
+            }
+            BaseBranchEntry::Branch { branch } => {
+                let icon = if branch.is_remote() {
+                    IconName::Screen
+                } else {
+                    IconName::GitBranchAlt
+                };
+                Some(
+                    ListItem::new(("base-branch", ix))
+                        .inset(true)
+                        .toggle_state(selected)
+                        .start_slot(Icon::new(icon).size(IconSize::Small).color(Color::Muted))
+                        .child(
+                            Label::new(branch.name().to_string())
+                                .single_line()
+                                .truncate(),
+                        ),
+                )
+            }
+        }
+    }
+}
+
+pub struct BaseBranchPicker {
+    pub picker: Entity<Picker<BaseBranchPickerDelegate>>,
+}
+
+impl BaseBranchPicker {
+    pub fn new(
+        repo: Option<Entity<Repository>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let picker = cx.new(|cx| {
+            Picker::uniform_list(
+                BaseBranchPickerDelegate::new(repo, window, cx),
+                window,
+                cx,
+            )
+        });
+        cx.subscribe(&picker, |_, _, _: &DismissEvent, cx| {
+            cx.emit(DismissEvent);
+        })
+        .detach();
+        Self { picker }
+    }
+}
+
+impl Render for BaseBranchPicker {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex().w(rems(34.)).child(self.picker.clone())
+    }
+}
+
+impl EventEmitter<DismissEvent> for BaseBranchPicker {}
+
+impl ModalView for BaseBranchPicker {}
+
+impl Focusable for BaseBranchPicker {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.picker.focus_handle(cx)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -1360,6 +1701,231 @@ mod tests {
             create_test_branch("feature-ui", false, None, Some(800)),
             create_test_branch("develop", false, None, Some(700)),
         ]
+    }
+
+    // [fork] compare with branch — helpers for BaseBranchPickerDelegate tests
+    fn make_base_delegate(
+        all_branches: Vec<Branch>,
+        recent_ref_names: Vec<&str>,
+        recent_open: bool,
+        local_open: bool,
+        remote_open: bool,
+    ) -> BaseBranchPickerDelegate {
+        BaseBranchPickerDelegate {
+            all_branches,
+            recent_ref_names: recent_ref_names
+                .into_iter()
+                .map(|s| SharedString::from(s.to_owned()))
+                .collect(),
+            recent_open,
+            local_open,
+            remote_open,
+            matches: vec![],
+            selected_index: 0,
+            last_query: String::new(),
+            _load_task: Task::ready(()),
+        }
+    }
+
+    fn section_header_title(entry: &BaseBranchEntry) -> Option<&str> {
+        match entry {
+            BaseBranchEntry::SectionHeader { title, .. } => Some(title.as_ref()),
+            _ => None,
+        }
+    }
+
+    fn branch_name(entry: &BaseBranchEntry) -> Option<&str> {
+        match entry {
+            BaseBranchEntry::Branch { branch } => Some(branch.name()),
+            _ => None,
+        }
+    }
+
+    fn is_header_open(entry: &BaseBranchEntry) -> Option<bool> {
+        match entry {
+            BaseBranchEntry::SectionHeader { is_open, .. } => Some(*is_open),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn test_rebuild_matches_recent_open_only() {
+        let branches = vec![
+            create_test_branch("main", true, None, Some(1000)),
+            create_test_branch("feature-a", false, None, Some(900)),
+            create_test_branch("origin/main", false, Some("origin"), Some(1000)),
+        ];
+        let mut delegate = make_base_delegate(
+            branches,
+            vec!["feature-a", "main"],
+            true,
+            false,
+            false,
+        );
+        delegate.rebuild_matches("");
+
+        let titles: Vec<_> = delegate
+            .matches
+            .iter()
+            .filter_map(|e| section_header_title(e))
+            .collect();
+        assert_eq!(titles, vec!["Recent", "Local", "Remote"]);
+
+        assert_eq!(is_header_open(&delegate.matches[0]), Some(true));
+        assert_eq!(branch_name(&delegate.matches[1]), Some("feature-a"));
+        assert_eq!(branch_name(&delegate.matches[2]), Some("main"));
+        assert_eq!(is_header_open(&delegate.matches[3]), Some(false));
+        assert_eq!(is_header_open(&delegate.matches[4]), Some(false));
+        assert_eq!(delegate.matches.len(), 5);
+    }
+
+    #[test]
+    fn test_rebuild_matches_local_open_shows_by_recency_excluding_recent() {
+        let branches = vec![
+            create_test_branch("feature-a", false, None, Some(900)),
+            create_test_branch("old-branch", false, None, Some(100)),
+            create_test_branch("newer-branch", false, None, Some(500)),
+        ];
+        let mut delegate =
+            make_base_delegate(branches, vec!["feature-a"], false, true, false);
+        delegate.rebuild_matches("");
+
+        // After "Local" header, branches should be sorted by recency (newer first), excl. feature-a
+        let local_start = delegate
+            .matches
+            .iter()
+            .position(|e| section_header_title(e) == Some("Local"))
+            .unwrap();
+        let local_branches: Vec<_> = delegate.matches[local_start + 1..]
+            .iter()
+            .take_while(|e| section_header_title(e).is_none())
+            .filter_map(|e| branch_name(e))
+            .collect();
+        assert_eq!(local_branches, vec!["newer-branch", "old-branch"]);
+    }
+
+    #[test]
+    fn test_rebuild_matches_remote_open_alphabetical() {
+        let branches = vec![
+            create_test_branch("feature-z", false, Some("origin"), None),
+            create_test_branch("feature-a", false, Some("origin"), None),
+            create_test_branch("feature-m", false, Some("origin"), None),
+        ];
+        let mut delegate = make_base_delegate(branches, vec![], false, false, true);
+        delegate.rebuild_matches("");
+
+        let remote_start = delegate
+            .matches
+            .iter()
+            .position(|e| section_header_title(e) == Some("Remote"))
+            .unwrap();
+        let remote_branches: Vec<_> = delegate.matches[remote_start + 1..]
+            .iter()
+            .filter_map(|e| branch_name(e))
+            .collect();
+        assert_eq!(
+            remote_branches,
+            vec!["origin/feature-a", "origin/feature-m", "origin/feature-z"]
+        );
+    }
+
+    #[test]
+    fn test_rebuild_matches_empty_recent_auto_open_local() {
+        // Simulates the post-load logic: if recent_ref_names is empty, local_open was set true.
+        let branches = vec![
+            create_test_branch("main", true, None, Some(1000)),
+        ];
+        let mut delegate = make_base_delegate(branches, vec![], false, true, false);
+        delegate.rebuild_matches("");
+
+        assert_eq!(is_header_open(&delegate.matches[0]), Some(false));
+        assert_eq!(is_header_open(&delegate.matches[1]), Some(true));
+        assert_eq!(branch_name(&delegate.matches[2]), Some("main"));
+    }
+
+    #[test]
+    fn test_rebuild_matches_query_shows_flat_no_headers() {
+        let branches = vec![
+            create_test_branch("feature-auth", false, None, None),
+            create_test_branch("feature-ui", false, None, None),
+            create_test_branch("main", true, None, None),
+        ];
+        let mut delegate = make_base_delegate(branches, vec![], true, false, false);
+        delegate.rebuild_matches("feat");
+
+        let has_header = delegate.matches.iter().any(|e| section_header_title(e).is_some());
+        assert!(!has_header, "query mode should show no section headers");
+
+        let names: Vec<_> = delegate.matches.iter().filter_map(|e| branch_name(e)).collect();
+        assert!(names.contains(&"feature-auth"));
+        assert!(names.contains(&"feature-ui"));
+        assert!(!names.contains(&"main"));
+    }
+
+    #[test]
+    fn test_rebuild_matches_query_cleared_restores_section_state() {
+        let branches = vec![
+            create_test_branch("feature-a", false, None, None),
+        ];
+        let mut delegate = make_base_delegate(
+            branches,
+            vec!["feature-a"],
+            true,
+            false,
+            false,
+        );
+        // Go into query mode
+        delegate.rebuild_matches("feat");
+        assert!(
+            delegate
+                .matches
+                .iter()
+                .all(|e| section_header_title(e).is_none()),
+            "query mode should have no headers"
+        );
+
+        // Clear query — section state should be preserved
+        delegate.rebuild_matches("");
+        assert_eq!(is_header_open(&delegate.matches[0]), Some(true));
+    }
+
+    #[test]
+    fn test_rebuild_matches_branch_excluded_from_local_when_in_recent() {
+        let branches = vec![
+            create_test_branch("shared", false, None, Some(500)),
+            create_test_branch("local-only", false, None, Some(400)),
+        ];
+        let mut delegate =
+            make_base_delegate(branches, vec!["shared"], true, true, false);
+        delegate.rebuild_matches("");
+
+        // "shared" should appear in Recent section and NOT in Local
+        let recent_start = 0; // header is index 0
+        let local_start = delegate
+            .matches
+            .iter()
+            .position(|e| section_header_title(e) == Some("Local"))
+            .unwrap();
+
+        let recent_names: Vec<_> = delegate.matches[recent_start + 1..local_start]
+            .iter()
+            .filter_map(|e| branch_name(e))
+            .collect();
+        let local_names: Vec<_> = delegate.matches[local_start + 1..]
+            .iter()
+            .take_while(|e| section_header_title(e).is_none())
+            .filter_map(|e| branch_name(e))
+            .collect();
+
+        assert!(recent_names.contains(&"shared"), "shared should be in Recent");
+        assert!(
+            !local_names.contains(&"shared"),
+            "shared should NOT be in Local"
+        );
+        assert!(
+            local_names.contains(&"local-only"),
+            "local-only should be in Local"
+        );
     }
 
     async fn init_branch_list_test(

@@ -3,7 +3,7 @@ use crate::commit_modal::CommitModal;
 use crate::commit_tooltip::CommitTooltip;
 use crate::commit_view::CommitView;
 use crate::git_panel_settings::GitPanelScrollbarAccessor;
-use crate::project_diff::{self, BranchDiff, Diff, ProjectDiff};
+use crate::project_diff::{self, Diff, OpenBranchDiffPicker, ProjectDiff};
 use crate::remote_output::{self, RemoteAction, SuccessMessage};
 use crate::{branch_picker, picker_prompt, render_remote_button};
 use crate::{
@@ -4663,18 +4663,19 @@ impl GitPanel {
             })
             .when(should_show_branch_diff, |this| {
                 this.child(
+                    // [fork] compare with branch — dispatch picker instead of hardcoded default
                     panel_filled_button("View Branch Diff")
                         .tooltip(move |_, cx| {
                             Tooltip::with_meta(
                                 "Branch Diff",
-                                Some(&BranchDiff),
-                                "Show diff between working directory and default branch",
+                                Some(&OpenBranchDiffPicker),
+                                "Show diff between working directory and a chosen branch",
                                 cx,
                             )
                         })
                         .on_click(move |_, _, cx| {
                             cx.defer(move |cx| {
-                                cx.dispatch_action(&BranchDiff);
+                                cx.dispatch_action(&OpenBranchDiffPicker);
                             })
                         }),
                 )
