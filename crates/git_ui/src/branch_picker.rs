@@ -73,6 +73,18 @@ pub fn open(
     })
 }
 
+// [fork] compare with branch
+pub fn open_branch_diff_picker(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let repo = workspace.project().read(cx).active_repository(cx);
+    workspace.toggle_modal(window, cx, |window, cx| {
+        BaseBranchPicker::new(repo, window, cx)
+    });
+}
+
 pub fn popover(
     workspace: WeakEntity<Workspace>,
     modal_style: bool,
@@ -1372,6 +1384,325 @@ impl PickerDelegate for BranchListDelegate {
     }
 }
 
+
+// ── [fork] compare with branch ─────────────────────────────────────────────
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Section {
+    Recent,
+    Local,
+    Remote,
+}
+
+#[derive(Clone, Debug)]
+enum BaseBranchEntry {
+    SectionHeader {
+        title: SharedString,
+        section: Section,
+        is_open: bool,
+    },
+    Branch {
+        branch: Branch,
+    },
+}
+
+pub struct BaseBranchPickerDelegate {
+    all_branches: Vec<Branch>,
+    recent_ref_names: Vec<SharedString>,
+    recent_open: bool,
+    local_open: bool,
+    remote_open: bool,
+    matches: Vec<BaseBranchEntry>,
+    selected_index: usize,
+    last_query: String,
+    _load_task: Task<()>,
+}
+
+impl BaseBranchPickerDelegate {
+    fn new(
+        repo: Option<Entity<Repository>>,
+        window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) -> Self {
+        let branches_rx = repo.as_ref().map(|r| r.update(cx, |r, _| r.branches()));
+        // recent_branches API not available upstream; default to Local section open
+
+        let load_task = cx.spawn_in(window, async move |picker, cx| {
+            let all_branches = match branches_rx {
+                Some(rx) => rx.await.ok().and_then(|r| r.ok()).unwrap_or_default(),
+                None => vec![],
+            };
+            let _ = picker.update_in(cx, |picker, window, cx| {
+                picker.delegate.all_branches = all_branches;
+                picker.refresh(window, cx);
+            });
+        });
+
+        Self {
+            all_branches: vec![],
+            recent_ref_names: vec![],
+            recent_open: false,
+            local_open: true,
+            remote_open: false,
+            matches: vec![],
+            selected_index: 0,
+            last_query: String::new(),
+            _load_task: load_task,
+        }
+    }
+
+    pub(crate) fn rebuild_matches(&mut self, query: &str) {
+        if !query.is_empty() {
+            let query_lower = query.to_lowercase();
+            self.matches = self
+                .all_branches
+                .iter()
+                .filter(|b| b.name().to_lowercase().contains(&query_lower))
+                .map(|b| BaseBranchEntry::Branch { branch: b.clone() })
+                .collect();
+            return;
+        }
+
+        let recent_names: HashSet<&str> =
+            self.recent_ref_names.iter().map(|s| s.as_ref()).collect();
+
+        let mut matches = Vec::new();
+
+        matches.push(BaseBranchEntry::SectionHeader {
+            title: "Recent".into(),
+            section: Section::Recent,
+            is_open: self.recent_open,
+        });
+        if self.recent_open {
+            for ref_name in &self.recent_ref_names {
+                if let Some(branch) = self
+                    .all_branches
+                    .iter()
+                    .find(|b| b.name() == ref_name.as_ref())
+                {
+                    matches.push(BaseBranchEntry::Branch {
+                        branch: branch.clone(),
+                    });
+                }
+            }
+        }
+
+        matches.push(BaseBranchEntry::SectionHeader {
+            title: "Local".into(),
+            section: Section::Local,
+            is_open: self.local_open,
+        });
+        if self.local_open {
+            let mut local: Vec<&Branch> = self
+                .all_branches
+                .iter()
+                .filter(|b| !b.is_remote() && !recent_names.contains(b.name()))
+                .collect();
+            local.sort_by_key(|b| {
+                b.most_recent_commit
+                    .as_ref()
+                    .map_or(i64::MAX, |c| -c.commit_timestamp)
+            });
+            for branch in local {
+                matches.push(BaseBranchEntry::Branch {
+                    branch: branch.clone(),
+                });
+            }
+        }
+
+        matches.push(BaseBranchEntry::SectionHeader {
+            title: "Remote".into(),
+            section: Section::Remote,
+            is_open: self.remote_open,
+        });
+        if self.remote_open {
+            let mut remotes: Vec<&Branch> = self
+                .all_branches
+                .iter()
+                .filter(|b| b.is_remote() && !recent_names.contains(b.name()))
+                .collect();
+            remotes.sort_by_key(|b| b.name().to_owned());
+            for branch in remotes {
+                matches.push(BaseBranchEntry::Branch {
+                    branch: branch.clone(),
+                });
+            }
+        }
+
+        self.matches = matches;
+    }
+}
+
+impl PickerDelegate for BaseBranchPickerDelegate {
+    type ListItem = ListItem;
+
+    fn placeholder_text(&self, _: &mut Window, _: &mut App) -> Arc<str> {
+        "Compare with branch…".into()
+    }
+
+    fn match_count(&self) -> usize {
+        self.matches.len()
+    }
+
+    fn selected_index(&self) -> usize {
+        self.selected_index
+    }
+
+    fn set_selected_index(
+        &mut self,
+        ix: usize,
+        _: &mut Window,
+        _: &mut Context<Picker<Self>>,
+    ) {
+        self.selected_index = ix;
+    }
+
+    fn update_matches(
+        &mut self,
+        query: String,
+        _: &mut Window,
+        _: &mut Context<Picker<Self>>,
+    ) -> Task<()> {
+        self.rebuild_matches(&query);
+        self.last_query = query;
+        if !self.matches.is_empty() {
+            self.selected_index = self.selected_index.min(self.matches.len() - 1);
+        }
+        Task::ready(())
+    }
+
+    fn confirm(
+        &mut self,
+        _secondary: bool,
+        window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) {
+        let Some(entry) = self.matches.get(self.selected_index).cloned() else {
+            return;
+        };
+        match entry {
+            BaseBranchEntry::SectionHeader { section, .. } => {
+                match section {
+                    Section::Recent => self.recent_open = !self.recent_open,
+                    Section::Local => self.local_open = !self.local_open,
+                    Section::Remote => self.remote_open = !self.remote_open,
+                }
+                let query = self.last_query.clone();
+                self.rebuild_matches(&query);
+                self.selected_index =
+                    self.selected_index.min(self.matches.len().saturating_sub(1));
+                cx.notify();
+            }
+            BaseBranchEntry::Branch { branch } => {
+                let base_ref: SharedString = branch.name().to_owned().into();
+                window.dispatch_action(
+                    crate::project_diff::BranchDiffWithBase { base_ref }.boxed_clone(),
+                    cx,
+                );
+                cx.emit(DismissEvent);
+            }
+        }
+    }
+
+    fn dismissed(&mut self, _: &mut Window, cx: &mut Context<Picker<Self>>) {
+        cx.emit(DismissEvent);
+    }
+
+    fn render_match(
+        &self,
+        ix: usize,
+        selected: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Picker<Self>>,
+    ) -> Option<Self::ListItem> {
+        let entry = self.matches.get(ix)?;
+        match entry {
+            BaseBranchEntry::SectionHeader { title, is_open, .. } => {
+                let icon = if *is_open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                };
+                Some(
+                    ListItem::new(("base-branch-section", ix))
+                        .inset(true)
+                        .toggle_state(selected)
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .child(
+                                    Icon::new(icon)
+                                        .size(IconSize::XSmall)
+                                        .color(Color::Muted),
+                                )
+                                .child(Label::new(title.clone()).color(Color::Muted)),
+                        ),
+                )
+            }
+            BaseBranchEntry::Branch { branch } => {
+                let icon = if branch.is_remote() {
+                    IconName::Screen
+                } else {
+                    IconName::GitBranch
+                };
+                Some(
+                    ListItem::new(("base-branch", ix))
+                        .inset(true)
+                        .toggle_state(selected)
+                        .start_slot(Icon::new(icon).size(IconSize::Small).color(Color::Muted))
+                        .child(
+                            Label::new(branch.name().to_string())
+                                .single_line()
+                                .truncate(),
+                        ),
+                )
+            }
+        }
+    }
+}
+
+pub struct BaseBranchPicker {
+    pub picker: Entity<Picker<BaseBranchPickerDelegate>>,
+}
+
+impl BaseBranchPicker {
+    pub fn new(
+        repo: Option<Entity<Repository>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let picker = cx.new(|cx| {
+            Picker::uniform_list(
+                BaseBranchPickerDelegate::new(repo, window, cx),
+                window,
+                cx,
+            )
+        });
+        cx.subscribe(&picker, |_, _, _: &DismissEvent, cx| {
+            cx.emit(DismissEvent);
+        })
+        .detach();
+        Self { picker }
+    }
+}
+
+impl Render for BaseBranchPicker {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex().w(rems(34.)).child(self.picker.clone())
+    }
+}
+
+impl EventEmitter<DismissEvent> for BaseBranchPicker {}
+
+impl ModalView for BaseBranchPicker {}
+
+impl Focusable for BaseBranchPicker {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.picker.focus_handle(cx)
+    }
+}
+
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -2130,3 +2461,989 @@ mod tests {
         });
     }
 }
+
+// [fork] compare with branch - tests for BaseBranchPicker
+#[cfg(test)]
+mod fork_tests {
+    use std::collections::HashSet;
+
+    use super::*;
+    use git::repository::{CommitSummary, Remote};
+    use gpui::{AppContext, TestAppContext, VisualTestContext};
+    use project::{FakeFs, Project};
+    use rand::{Rng, rngs::StdRng};
+    use serde_json::json;
+    use settings::SettingsStore;
+    use util::path;
+    use workspace::MultiWorkspace;
+
+    fn init_test(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+    }
+
+    fn create_test_branch(
+        name: &str,
+        is_head: bool,
+        remote_name: Option<&str>,
+        timestamp: Option<i64>,
+    ) -> Branch {
+        let ref_name = match remote_name {
+            Some(remote_name) => format!("refs/remotes/{remote_name}/{name}"),
+            None => format!("refs/heads/{name}"),
+        };
+
+        Branch {
+            is_head,
+            ref_name: ref_name.into(),
+            upstream: None,
+            most_recent_commit: timestamp.map(|ts| CommitSummary {
+                sha: "abc123".into(),
+                commit_timestamp: ts,
+                author_name: "Test Author".into(),
+                subject: "Test commit".into(),
+                has_parent: true,
+            }),
+        }
+    }
+
+    fn create_test_branches() -> Vec<Branch> {
+        vec![
+            create_test_branch("main", true, None, Some(1000)),
+            create_test_branch("feature-auth", false, None, Some(900)),
+            create_test_branch("feature-ui", false, None, Some(800)),
+            create_test_branch("develop", false, None, Some(700)),
+        ]
+    }
+
+    // [fork] compare with branch — helpers for BaseBranchPickerDelegate tests
+    fn make_base_delegate(
+        all_branches: Vec<Branch>,
+        recent_ref_names: Vec<&str>,
+        recent_open: bool,
+        local_open: bool,
+        remote_open: bool,
+    ) -> BaseBranchPickerDelegate {
+        BaseBranchPickerDelegate {
+            all_branches,
+            recent_ref_names: recent_ref_names
+                .into_iter()
+                .map(|s| SharedString::from(s.to_owned()))
+                .collect(),
+            recent_open,
+            local_open,
+            remote_open,
+            matches: vec![],
+            selected_index: 0,
+            last_query: String::new(),
+            _load_task: Task::ready(()),
+        }
+    }
+
+    fn section_header_title(entry: &BaseBranchEntry) -> Option<&str> {
+        match entry {
+            BaseBranchEntry::SectionHeader { title, .. } => Some(title.as_ref()),
+            _ => None,
+        }
+    }
+
+    fn branch_name(entry: &BaseBranchEntry) -> Option<&str> {
+        match entry {
+            BaseBranchEntry::Branch { branch } => Some(branch.name()),
+            _ => None,
+        }
+    }
+
+    fn is_header_open(entry: &BaseBranchEntry) -> Option<bool> {
+        match entry {
+            BaseBranchEntry::SectionHeader { is_open, .. } => Some(*is_open),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn test_rebuild_matches_recent_open_only() {
+        let branches = vec![
+            create_test_branch("main", true, None, Some(1000)),
+            create_test_branch("feature-a", false, None, Some(900)),
+            create_test_branch("origin/main", false, Some("origin"), Some(1000)),
+        ];
+        let mut delegate = make_base_delegate(
+            branches,
+            vec!["feature-a", "main"],
+            true,
+            false,
+            false,
+        );
+        delegate.rebuild_matches("");
+
+        let titles: Vec<_> = delegate
+            .matches
+            .iter()
+            .filter_map(|e| section_header_title(e))
+            .collect();
+        assert_eq!(titles, vec!["Recent", "Local", "Remote"]);
+
+        assert_eq!(is_header_open(&delegate.matches[0]), Some(true));
+        assert_eq!(branch_name(&delegate.matches[1]), Some("feature-a"));
+        assert_eq!(branch_name(&delegate.matches[2]), Some("main"));
+        assert_eq!(is_header_open(&delegate.matches[3]), Some(false));
+        assert_eq!(is_header_open(&delegate.matches[4]), Some(false));
+        assert_eq!(delegate.matches.len(), 5);
+    }
+
+    #[test]
+    fn test_rebuild_matches_local_open_shows_by_recency_excluding_recent() {
+        let branches = vec![
+            create_test_branch("feature-a", false, None, Some(900)),
+            create_test_branch("old-branch", false, None, Some(100)),
+            create_test_branch("newer-branch", false, None, Some(500)),
+        ];
+        let mut delegate =
+            make_base_delegate(branches, vec!["feature-a"], false, true, false);
+        delegate.rebuild_matches("");
+
+        // After "Local" header, branches should be sorted by recency (newer first), excl. feature-a
+        let local_start = delegate
+            .matches
+            .iter()
+            .position(|e| section_header_title(e) == Some("Local"))
+            .unwrap();
+        let local_branches: Vec<_> = delegate.matches[local_start + 1..]
+            .iter()
+            .take_while(|e| section_header_title(e).is_none())
+            .filter_map(|e| branch_name(e))
+            .collect();
+        assert_eq!(local_branches, vec!["newer-branch", "old-branch"]);
+    }
+
+    #[test]
+    fn test_rebuild_matches_remote_open_alphabetical() {
+        let branches = vec![
+            create_test_branch("feature-z", false, Some("origin"), None),
+            create_test_branch("feature-a", false, Some("origin"), None),
+            create_test_branch("feature-m", false, Some("origin"), None),
+        ];
+        let mut delegate = make_base_delegate(branches, vec![], false, false, true);
+        delegate.rebuild_matches("");
+
+        let remote_start = delegate
+            .matches
+            .iter()
+            .position(|e| section_header_title(e) == Some("Remote"))
+            .unwrap();
+        let remote_branches: Vec<_> = delegate.matches[remote_start + 1..]
+            .iter()
+            .filter_map(|e| branch_name(e))
+            .collect();
+        assert_eq!(
+            remote_branches,
+            vec!["origin/feature-a", "origin/feature-m", "origin/feature-z"]
+        );
+    }
+
+    #[test]
+    fn test_rebuild_matches_empty_recent_auto_open_local() {
+        // Simulates the post-load logic: if recent_ref_names is empty, local_open was set true.
+        let branches = vec![
+            create_test_branch("main", true, None, Some(1000)),
+        ];
+        let mut delegate = make_base_delegate(branches, vec![], false, true, false);
+        delegate.rebuild_matches("");
+
+        assert_eq!(is_header_open(&delegate.matches[0]), Some(false));
+        assert_eq!(is_header_open(&delegate.matches[1]), Some(true));
+        assert_eq!(branch_name(&delegate.matches[2]), Some("main"));
+    }
+
+    #[test]
+    fn test_rebuild_matches_query_shows_flat_no_headers() {
+        let branches = vec![
+            create_test_branch("feature-auth", false, None, None),
+            create_test_branch("feature-ui", false, None, None),
+            create_test_branch("main", true, None, None),
+        ];
+        let mut delegate = make_base_delegate(branches, vec![], true, false, false);
+        delegate.rebuild_matches("feat");
+
+        let has_header = delegate.matches.iter().any(|e| section_header_title(e).is_some());
+        assert!(!has_header, "query mode should show no section headers");
+
+        let names: Vec<_> = delegate.matches.iter().filter_map(|e| branch_name(e)).collect();
+        assert!(names.contains(&"feature-auth"));
+        assert!(names.contains(&"feature-ui"));
+        assert!(!names.contains(&"main"));
+    }
+
+    #[test]
+    fn test_rebuild_matches_query_cleared_restores_section_state() {
+        let branches = vec![
+            create_test_branch("feature-a", false, None, None),
+        ];
+        let mut delegate = make_base_delegate(
+            branches,
+            vec!["feature-a"],
+            true,
+            false,
+            false,
+        );
+        // Go into query mode
+        delegate.rebuild_matches("feat");
+        assert!(
+            delegate
+                .matches
+                .iter()
+                .all(|e| section_header_title(e).is_none()),
+            "query mode should have no headers"
+        );
+
+        // Clear query — section state should be preserved
+        delegate.rebuild_matches("");
+        assert_eq!(is_header_open(&delegate.matches[0]), Some(true));
+    }
+
+    #[test]
+    fn test_rebuild_matches_branch_excluded_from_local_when_in_recent() {
+        let branches = vec![
+            create_test_branch("shared", false, None, Some(500)),
+            create_test_branch("local-only", false, None, Some(400)),
+        ];
+        let mut delegate =
+            make_base_delegate(branches, vec!["shared"], true, true, false);
+        delegate.rebuild_matches("");
+
+        // "shared" should appear in Recent section and NOT in Local
+        let recent_start = 0; // header is index 0
+        let local_start = delegate
+            .matches
+            .iter()
+            .position(|e| section_header_title(e) == Some("Local"))
+            .unwrap();
+
+        let recent_names: Vec<_> = delegate.matches[recent_start + 1..local_start]
+            .iter()
+            .filter_map(|e| branch_name(e))
+            .collect();
+        let local_names: Vec<_> = delegate.matches[local_start + 1..]
+            .iter()
+            .take_while(|e| section_header_title(e).is_none())
+            .filter_map(|e| branch_name(e))
+            .collect();
+
+        assert!(recent_names.contains(&"shared"), "shared should be in Recent");
+        assert!(
+            !local_names.contains(&"shared"),
+            "shared should NOT be in Local"
+        );
+        assert!(
+            local_names.contains(&"local-only"),
+            "local-only should be in Local"
+        );
+    }
+
+    async fn init_branch_list_test(
+        repository: Option<Entity<Repository>>,
+        branches: Vec<Branch>,
+        cx: &mut TestAppContext,
+    ) -> (Entity<BranchList>, VisualTestContext) {
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+
+        let window_handle =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = window_handle
+            .read_with(cx, |mw, _| mw.workspace().clone())
+            .unwrap();
+
+        let branch_list = window_handle
+            .update(cx, |_multi_workspace, window, cx| {
+                cx.new(|cx| {
+                    let mut delegate = BranchListDelegate::new(
+                        workspace.downgrade(),
+                        repository,
+                        BranchListStyle::Modal,
+                        cx,
+                    );
+                    delegate.all_branches = branches;
+                    let picker = cx.new(|cx| Picker::uniform_list(delegate, window, cx));
+                    let picker_focus_handle = picker.focus_handle(cx);
+                    picker.update(cx, |picker, _| {
+                        picker.delegate.focus_handle = picker_focus_handle.clone();
+                    });
+
+                    let _subscription = cx.subscribe(&picker, |_, _, _, cx| {
+                        cx.emit(DismissEvent);
+                    });
+
+                    BranchList {
+                        picker,
+                        picker_focus_handle,
+                        width: rems(34.),
+                        _subscriptions: vec![_subscription],
+                        embedded: false,
+                    }
+                })
+            })
+            .unwrap();
+
+        let cx = VisualTestContext::from_window(window_handle.into(), cx);
+
+        (branch_list, cx)
+    }
+
+    async fn init_fake_repository(
+        cx: &mut TestAppContext,
+    ) -> (Entity<Project>, Entity<Repository>) {
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/dir"),
+            json!({
+                ".git": {},
+                "file.txt": "buffer_text".to_string()
+            }),
+        )
+        .await;
+        fs.set_head_for_repo(
+            path!("/dir/.git").as_ref(),
+            &[("file.txt", "test".to_string())],
+            "deadbeef",
+        );
+        fs.set_index_for_repo(
+            path!("/dir/.git").as_ref(),
+            &[("file.txt", "index_text".to_string())],
+        );
+
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let repository = cx.read(|cx| project.read(cx).active_repository(cx));
+
+        (project, repository.unwrap())
+    }
+
+    #[gpui::test]
+    async fn test_update_branch_matches_with_query(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let branches = create_test_branches();
+        let (branch_list, mut ctx) = init_branch_list_test(None, branches, cx).await;
+        let cx = &mut ctx;
+
+        branch_list
+            .update_in(cx, |branch_list, window, cx| {
+                let query = "feature".to_string();
+                branch_list.picker.update(cx, |picker, cx| {
+                    picker.delegate.update_matches(query, window, cx)
+                })
+            })
+            .await;
+        cx.run_until_parked();
+
+        branch_list.update(cx, |branch_list, cx| {
+            branch_list.picker.update(cx, |picker, _cx| {
+                // Should have 2 existing branches + 1 "create new branch" entry = 3 total
+                assert_eq!(picker.delegate.matches.len(), 3);
+                assert!(
+                    picker
+                        .delegate
+                        .matches
+                        .iter()
+                        .any(|m| m.name() == "feature-auth")
+                );
+                assert!(
+                    picker
+                        .delegate
+                        .matches
+                        .iter()
+                        .any(|m| m.name() == "feature-ui")
+                );
+                // Verify the last entry is the "create new branch" option
+                let last_match = picker.delegate.matches.last().unwrap();
+                assert!(last_match.is_new_branch());
+            })
+        });
+    }
+
+    async fn update_branch_list_matches_with_empty_query(
+        branch_list: &Entity<BranchList>,
+        cx: &mut VisualTestContext,
+    ) {
+        branch_list
+            .update_in(cx, |branch_list, window, cx| {
+                branch_list.picker.update(cx, |picker, cx| {
+                    picker.delegate.update_matches(String::new(), window, cx)
+                })
+            })
+            .await;
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn test_delete_branch(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (_project, repository) = init_fake_repository(cx).await;
+
+        let branches = create_test_branches();
+
+        let branch_names = branches
+            .iter()
+            .map(|branch| branch.name().to_string())
+            .collect::<Vec<String>>();
+        let repo = repository.clone();
+        cx.spawn(async move |mut cx| {
+            for branch in branch_names {
+                repo.update(&mut cx, |repo, _| repo.create_branch(branch, None))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+        })
+        .await;
+        cx.run_until_parked();
+
+        let (branch_list, mut ctx) = init_branch_list_test(repository.into(), branches, cx).await;
+        let cx = &mut ctx;
+
+        update_branch_list_matches_with_empty_query(&branch_list, cx).await;
+
+        let branch_to_delete = branch_list.update_in(cx, |branch_list, window, cx| {
+            branch_list.picker.update(cx, |picker, cx| {
+                assert_eq!(picker.delegate.matches.len(), 4);
+                let branch_to_delete = picker.delegate.matches.get(1).unwrap().name().to_string();
+                picker.delegate.delete_at(1, window, cx);
+                branch_to_delete
+            })
+        });
+        cx.run_until_parked();
+
+        let expected_branches = ["main", "feature-auth", "feature-ui", "develop"]
+            .into_iter()
+            .filter(|name| name != &branch_to_delete)
+            .collect::<HashSet<_>>();
+        let repo_branches = branch_list
+            .update(cx, |branch_list, cx| {
+                branch_list.picker.update(cx, |picker, cx| {
+                    picker
+                        .delegate
+                        .repo
+                        .as_ref()
+                        .unwrap()
+                        .update(cx, |repo, _cx| repo.branches())
+                })
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let repo_branches = repo_branches
+            .iter()
+            .map(|b| b.name())
+            .collect::<HashSet<_>>();
+        assert_eq!(&repo_branches, &expected_branches);
+
+        branch_list.update(cx, move |branch_list, cx| {
+            branch_list.picker.update(cx, move |picker, _cx| {
+                assert_eq!(picker.delegate.matches.len(), 3);
+                let branches = picker
+                    .delegate
+                    .matches
+                    .iter()
+                    .map(|be| be.name())
+                    .collect::<HashSet<_>>();
+                assert_eq!(branches, expected_branches);
+            })
+        });
+    }
+
+    #[gpui::test]
+    async fn test_delete_remote_branch(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (_project, repository) = init_fake_repository(cx).await;
+        let branches = vec![
+            create_test_branch("main", true, Some("origin"), Some(1000)),
+            create_test_branch("feature-auth", false, Some("origin"), Some(900)),
+            create_test_branch("feature-ui", false, Some("fork"), Some(800)),
+            create_test_branch("develop", false, Some("private"), Some(700)),
+        ];
+
+        let branch_names = branches
+            .iter()
+            .map(|branch| branch.name().to_string())
+            .collect::<Vec<String>>();
+        let repo = repository.clone();
+        cx.spawn(async move |mut cx| {
+            for branch in branch_names {
+                repo.update(&mut cx, |repo, _| repo.create_branch(branch, None))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+        })
+        .await;
+        cx.run_until_parked();
+
+        let (branch_list, mut ctx) = init_branch_list_test(repository.into(), branches, cx).await;
+        let cx = &mut ctx;
+        // Enable remote filter
+        branch_list.update(cx, |branch_list, cx| {
+            branch_list.picker.update(cx, |picker, _cx| {
+                picker.delegate.branch_filter = BranchFilter::Remote;
+            });
+        });
+        update_branch_list_matches_with_empty_query(&branch_list, cx).await;
+
+        // Check matches, it should match all existing branches and no option to create new branch
+        let branch_to_delete = branch_list.update_in(cx, |branch_list, window, cx| {
+            branch_list.picker.update(cx, |picker, cx| {
+                assert_eq!(picker.delegate.matches.len(), 4);
+                let branch_to_delete = picker.delegate.matches.get(1).unwrap().name().to_string();
+                picker.delegate.delete_at(1, window, cx);
+                branch_to_delete
+            })
+        });
+        cx.run_until_parked();
+
+        let expected_branches = [
+            "origin/main",
+            "origin/feature-auth",
+            "fork/feature-ui",
+            "private/develop",
+        ]
+        .into_iter()
+        .filter(|name| name != &branch_to_delete)
+        .collect::<HashSet<_>>();
+        let repo_branches = branch_list
+            .update(cx, |branch_list, cx| {
+                branch_list.picker.update(cx, |picker, cx| {
+                    picker
+                        .delegate
+                        .repo
+                        .as_ref()
+                        .unwrap()
+                        .update(cx, |repo, _cx| repo.branches())
+                })
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let repo_branches = repo_branches
+            .iter()
+            .map(|b| b.name())
+            .collect::<HashSet<_>>();
+        assert_eq!(&repo_branches, &expected_branches);
+
+        // Check matches, it should match one less branch than before
+        branch_list.update(cx, move |branch_list, cx| {
+            branch_list.picker.update(cx, move |picker, _cx| {
+                assert_eq!(picker.delegate.matches.len(), 3);
+                let branches = picker
+                    .delegate
+                    .matches
+                    .iter()
+                    .map(|be| be.name())
+                    .collect::<HashSet<_>>();
+                assert_eq!(branches, expected_branches);
+            })
+        });
+    }
+
+    #[gpui::test]
+    async fn test_branch_filter_shows_all_then_remotes_and_applies_query(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let branches = vec![
+            create_test_branch("main", true, Some("origin"), Some(1000)),
+            create_test_branch("feature-auth", false, Some("fork"), Some(900)),
+            create_test_branch("feature-ui", false, None, Some(800)),
+            create_test_branch("develop", false, None, Some(700)),
+        ];
+
+        let (branch_list, mut ctx) = init_branch_list_test(None, branches, cx).await;
+        let cx = &mut ctx;
+
+        update_branch_list_matches_with_empty_query(&branch_list, cx).await;
+
+        branch_list.update(cx, |branch_list, cx| {
+            branch_list.picker.update(cx, |picker, _cx| {
+                assert_eq!(picker.delegate.matches.len(), 4);
+
+                let branches = picker
+                    .delegate
+                    .matches
+                    .iter()
+                    .map(|be| be.name())
+                    .collect::<HashSet<_>>();
+                assert_eq!(
+                    branches,
+                    ["origin/main", "fork/feature-auth", "feature-ui", "develop"]
+                        .into_iter()
+                        .collect::<HashSet<_>>()
+                );
+
+                // Locals should be listed before remotes.
+                let ordered = picker
+                    .delegate
+                    .matches
+                    .iter()
+                    .map(|be| be.name())
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    ordered,
+                    vec!["feature-ui", "develop", "origin/main", "fork/feature-auth"]
+                );
+
+                // Verify the last entry is NOT the "create new branch" option
+                let last_match = picker.delegate.matches.last().unwrap();
+                assert!(!last_match.is_new_branch());
+                assert!(!last_match.is_new_url());
+            })
+        });
+
+        branch_list.update(cx, |branch_list, cx| {
+            branch_list.picker.update(cx, |picker, _cx| {
+                picker.delegate.branch_filter = BranchFilter::Remote;
+            })
+        });
+
+        update_branch_list_matches_with_empty_query(&branch_list, cx).await;
+
+        branch_list
+            .update_in(cx, |branch_list, window, cx| {
+                branch_list.picker.update(cx, |picker, cx| {
+                    assert_eq!(picker.delegate.matches.len(), 2);
+                    let branches = picker
+                        .delegate
+                        .matches
+                        .iter()
+                        .map(|be| be.name())
+                        .collect::<HashSet<_>>();
+                    assert_eq!(
+                        branches,
+                        ["origin/main", "fork/feature-auth"]
+                            .into_iter()
+                            .collect::<HashSet<_>>()
+                    );
+
+                    // Verify the last entry is NOT the "create new branch" option
+                    let last_match = picker.delegate.matches.last().unwrap();
+                    assert!(!last_match.is_new_url());
+                    picker.delegate.branch_filter = BranchFilter::Remote;
+                    picker
+                        .delegate
+                        .update_matches(String::from("fork"), window, cx)
+                })
+            })
+            .await;
+        cx.run_until_parked();
+
+        branch_list.update(cx, |branch_list, cx| {
+            branch_list.picker.update(cx, |picker, _cx| {
+                // Should have 1 existing branch + 1 "create new branch" entry = 2 total
+                assert_eq!(picker.delegate.matches.len(), 2);
+                assert!(
+                    picker
+                        .delegate
+                        .matches
+                        .iter()
+                        .any(|m| m.name() == "fork/feature-auth")
+                );
+                // Verify the last entry is the "create new branch" option
+                let last_match = picker.delegate.matches.last().unwrap();
+                assert!(last_match.is_new_branch());
+            })
+        });
+    }
+
+    #[gpui::test]
+    async fn test_new_branch_creation_with_query(test_cx: &mut TestAppContext) {
+        const MAIN_BRANCH: &str = "main";
+        const FEATURE_BRANCH: &str = "feature";
+        const NEW_BRANCH: &str = "new-feature-branch";
+
+        init_test(test_cx);
+        let (_project, repository) = init_fake_repository(test_cx).await;
+
+        let branches = vec![
+            create_test_branch(MAIN_BRANCH, true, None, Some(1000)),
+            create_test_branch(FEATURE_BRANCH, false, None, Some(900)),
+        ];
+
+        let (branch_list, mut ctx) =
+            init_branch_list_test(repository.into(), branches, test_cx).await;
+        let cx = &mut ctx;
+
+        branch_list
+            .update_in(cx, |branch_list, window, cx| {
+                branch_list.picker.update(cx, |picker, cx| {
+                    picker
+                        .delegate
+                        .update_matches(NEW_BRANCH.to_string(), window, cx)
+                })
+            })
+            .await;
+
+        cx.run_until_parked();
+
+        branch_list.update_in(cx, |branch_list, window, cx| {
+            branch_list.picker.update(cx, |picker, cx| {
+                let last_match = picker.delegate.matches.last().unwrap();
+                assert!(last_match.is_new_branch());
+                assert_eq!(last_match.name(), NEW_BRANCH);
+                // State is NewBranch because no existing branches fuzzy-match the query
+                assert!(matches!(picker.delegate.state, PickerState::NewBranch));
+                picker.delegate.confirm(false, window, cx);
+            })
+        });
+        cx.run_until_parked();
+
+        let branches = branch_list
+            .update(cx, |branch_list, cx| {
+                branch_list.picker.update(cx, |picker, cx| {
+                    picker
+                        .delegate
+                        .repo
+                        .as_ref()
+                        .unwrap()
+                        .update(cx, |repo, _cx| repo.branches())
+                })
+            })
+            .await
+            .unwrap()
+            .unwrap();
+
+        let new_branch = branches
+            .into_iter()
+            .find(|branch| branch.name() == NEW_BRANCH)
+            .expect("new-feature-branch should exist");
+        assert_eq!(
+            new_branch.ref_name.as_ref(),
+            &format!("refs/heads/{NEW_BRANCH}"),
+            "branch ref_name should not have duplicate refs/heads/ prefix"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_remote_url_detection_https(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (_project, repository) = init_fake_repository(cx).await;
+        let branches = vec![create_test_branch("main", true, None, Some(1000))];
+
+        let (branch_list, mut ctx) = init_branch_list_test(repository.into(), branches, cx).await;
+        let cx = &mut ctx;
+
+        branch_list
+            .update_in(cx, |branch_list, window, cx| {
+                branch_list.picker.update(cx, |picker, cx| {
+                    let query = "https://github.com/user/repo.git".to_string();
+                    picker.delegate.update_matches(query, window, cx)
+                })
+            })
+            .await;
+
+        cx.run_until_parked();
+
+        branch_list
+            .update_in(cx, |branch_list, window, cx| {
+                branch_list.picker.update(cx, |picker, cx| {
+                    let last_match = picker.delegate.matches.last().unwrap();
+                    assert!(last_match.is_new_url());
+                    assert!(matches!(picker.delegate.state, PickerState::NewRemote));
+                    picker.delegate.confirm(false, window, cx);
+                    assert_eq!(picker.delegate.matches.len(), 0);
+                    if let PickerState::CreateRemote(remote_url) = &picker.delegate.state
+                        && remote_url.as_ref() == "https://github.com/user/repo.git"
+                    {
+                    } else {
+                        panic!("wrong picker state");
+                    }
+                    picker
+                        .delegate
+                        .update_matches("my_new_remote".to_string(), window, cx)
+                })
+            })
+            .await;
+
+        cx.run_until_parked();
+
+        branch_list.update_in(cx, |branch_list, window, cx| {
+            branch_list.picker.update(cx, |picker, cx| {
+                assert_eq!(picker.delegate.matches.len(), 1);
+                assert!(matches!(
+                    picker.delegate.matches.first(),
+                    Some(Entry::NewRemoteName { name, url })
+                        if name == "my_new_remote" && url.as_ref() == "https://github.com/user/repo.git"
+                ));
+                picker.delegate.confirm(false, window, cx);
+            })
+        });
+        cx.run_until_parked();
+
+        // List remotes
+        let remotes = branch_list
+            .update(cx, |branch_list, cx| {
+                branch_list.picker.update(cx, |picker, cx| {
+                    picker
+                        .delegate
+                        .repo
+                        .as_ref()
+                        .unwrap()
+                        .update(cx, |repo, _cx| repo.get_remotes(None, false))
+                })
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            remotes,
+            vec![Remote {
+                name: SharedString::from("my_new_remote")
+            }]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_confirm_remote_url_transitions(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let branches = vec![create_test_branch("main_branch", true, None, Some(1000))];
+        let (branch_list, mut ctx) = init_branch_list_test(None, branches, cx).await;
+        let cx = &mut ctx;
+
+        branch_list
+            .update_in(cx, |branch_list, window, cx| {
+                branch_list.picker.update(cx, |picker, cx| {
+                    let query = "https://github.com/user/repo.git".to_string();
+                    picker.delegate.update_matches(query, window, cx)
+                })
+            })
+            .await;
+        cx.run_until_parked();
+
+        // Try to create a new remote but cancel in the middle of the process
+        branch_list
+            .update_in(cx, |branch_list, window, cx| {
+                branch_list.picker.update(cx, |picker, cx| {
+                    picker.delegate.selected_index = picker.delegate.matches.len() - 1;
+                    picker.delegate.confirm(false, window, cx);
+
+                    assert!(matches!(
+                        picker.delegate.state,
+                        PickerState::CreateRemote(_)
+                    ));
+                    if let PickerState::CreateRemote(ref url) = picker.delegate.state {
+                        assert_eq!(url.as_ref(), "https://github.com/user/repo.git");
+                    }
+                    assert_eq!(picker.delegate.matches.len(), 0);
+                    picker.delegate.dismissed(window, cx);
+                    assert!(matches!(picker.delegate.state, PickerState::List));
+                    let query = "main".to_string();
+                    picker.delegate.update_matches(query, window, cx)
+                })
+            })
+            .await;
+        cx.run_until_parked();
+
+        // Try to search a branch again to see if the state is restored properly
+        branch_list.update(cx, |branch_list, cx| {
+            branch_list.picker.update(cx, |picker, _cx| {
+                // Should have 1 existing branch + 1 "create new branch" entry = 2 total
+                assert_eq!(picker.delegate.matches.len(), 2);
+                assert!(
+                    picker
+                        .delegate
+                        .matches
+                        .iter()
+                        .any(|m| m.name() == "main_branch")
+                );
+                // Verify the last entry is the "create new branch" option
+                let last_match = picker.delegate.matches.last().unwrap();
+                assert!(last_match.is_new_branch());
+            })
+        });
+    }
+
+    #[gpui::test]
+    async fn test_confirm_remote_url_does_not_dismiss(cx: &mut TestAppContext) {
+        const REMOTE_URL: &str = "https://github.com/user/repo.git";
+
+        init_test(cx);
+        let branches = vec![create_test_branch("main", true, None, Some(1000))];
+
+        let (branch_list, mut ctx) = init_branch_list_test(None, branches, cx).await;
+        let cx = &mut ctx;
+
+        let subscription = cx.update(|_, cx| {
+            cx.subscribe(&branch_list, |_, _: &DismissEvent, _| {
+                panic!("DismissEvent should not be emitted when confirming a remote URL");
+            })
+        });
+
+        branch_list
+            .update_in(cx, |branch_list, window, cx| {
+                window.focus(&branch_list.picker_focus_handle, cx);
+                assert!(
+                    branch_list.picker_focus_handle.is_focused(window),
+                    "Branch picker should be focused when selecting an entry"
+                );
+
+                branch_list.picker.update(cx, |picker, cx| {
+                    picker
+                        .delegate
+                        .update_matches(REMOTE_URL.to_string(), window, cx)
+                })
+            })
+            .await;
+
+        cx.run_until_parked();
+
+        branch_list.update_in(cx, |branch_list, window, cx| {
+            // Re-focus the picker since workspace initialization during run_until_parked
+            window.focus(&branch_list.picker_focus_handle, cx);
+
+            branch_list.picker.update(cx, |picker, cx| {
+                let last_match = picker.delegate.matches.last().unwrap();
+                assert!(last_match.is_new_url());
+                assert!(matches!(picker.delegate.state, PickerState::NewRemote));
+
+                picker.delegate.confirm(false, window, cx);
+
+                assert!(
+                    matches!(picker.delegate.state, PickerState::CreateRemote(ref url) if url.as_ref() == REMOTE_URL),
+                    "State should transition to CreateRemote with the URL"
+                );
+            });
+
+            assert!(
+                branch_list.picker_focus_handle.is_focused(window),
+                "Branch list picker should still be focused after confirming remote URL"
+            );
+        });
+
+        cx.run_until_parked();
+
+        drop(subscription);
+    }
+
+    #[gpui::test(iterations = 10)]
+    async fn test_empty_query_displays_all_branches(mut rng: StdRng, cx: &mut TestAppContext) {
+        init_test(cx);
+        let branch_count = rng.random_range(13..540);
+
+        let branches: Vec<Branch> = (0..branch_count)
+            .map(|i| create_test_branch(&format!("branch-{:02}", i), i == 0, None, Some(i * 100)))
+            .collect();
+
+        let (branch_list, mut ctx) = init_branch_list_test(None, branches, cx).await;
+        let cx = &mut ctx;
+
+        update_branch_list_matches_with_empty_query(&branch_list, cx).await;
+
+        branch_list.update(cx, |branch_list, cx| {
+            branch_list.picker.update(cx, |picker, _cx| {
+                assert_eq!(picker.delegate.matches.len(), branch_count as usize);
+            })
+        });
+    }
+}
+
