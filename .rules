@@ -1,3 +1,45 @@
+# Fork maintenance philosophy
+
+This is a personal fork of Zed intended to be kept in sync with upstream stable releases via periodic rebases. Features are developed here first and may or may not be submitted upstream. All personal additions must be written in a way that minimizes rebase friction, even at the cost of being slightly less idiomatic.
+
+## Core principle: additive over invasive
+
+Personal features must be implemented additively. The goal is that when a conflict arises on rebase, the resolution is always "keep upstream's version of the existing function, re-apply the new addition alongside it" — never "reconcile two conflicting modifications of the same logic."
+
+**Prefer:**
+- New methods on existing types rather than modifying existing method bodies
+- New fields on structs (which append cleanly) rather than changing field types
+- New functions called from a minimal hook in existing code rather than weaving new logic throughout
+- New files for substantial feature logic rather than growing an upstream file significantly
+
+**Avoid:**
+- Modifying the bodies of existing upstream functions when a new function could be called instead
+- Changing the signatures of public upstream APIs
+- Interleaving personal logic with upstream logic inside the same function
+
+## Narrow integration points
+
+Each personal feature should touch the fewest possible upstream files. Where integration with upstream code is unavoidable, the coupling should be:
+
+- **Small**: a single call site, a single new field, a single new trait impl
+- **Isolated**: the call site should read as an obvious extension hook, not an embedded behavior change
+- **Reversible**: removing the personal feature should require deleting the new code and removing the few call sites, not untangling logic from upstream code
+
+## Test isolation
+
+Tests for personal features should not modify upstream test infrastructure. Use separate test files (e.g. `sidebar_tests.rs`) and set up fresh state rather than modifying shared test helpers. Tests should pass in isolation and verify only the personal feature's behavior.
+
+## Labeling custom additions
+
+When modifying an upstream file to hook in a personal feature, add a comment at each call site marking it as a personal addition:
+
+```rust
+// [fork] thread scope support
+agent_panel.new_thread_with_scope(scope, window, cx);
+```
+
+This makes it easy to locate all integration points during a rebase and quickly assess whether a conflict is in personal code or upstream code.
+
 # Rust coding guidelines
 
 * Prioritize code correctness and clarity. Speed and efficiency are secondary priorities unless otherwise specified.
