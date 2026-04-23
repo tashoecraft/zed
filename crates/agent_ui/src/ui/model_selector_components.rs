@@ -1,8 +1,25 @@
-use gpui::{Action, ClickEvent, FocusHandle, prelude::*};
+use gpui::{Action, ClickEvent, FocusHandle, Hsla, hsla, prelude::*};
 use ui::{Chip, ElevationIndex, KeyBinding, ListItem, ListItemSpacing, Tooltip, prelude::*};
 use zed_actions::agent::ToggleModelSelector;
 
 use crate::CycleFavoriteModels;
+
+// [fork] brand colors for AI provider icons
+pub(crate) fn model_icon_brand_color(icon_name: IconName) -> Option<Hsla> {
+    match icon_name {
+        IconName::AiAnthropic | IconName::AiClaude => Some(hsla(0.057, 0.65, 0.59, 1.0)),
+        IconName::AiGoogle | IconName::AiGemini => Some(hsla(0.608, 0.86, 0.60, 1.0)),
+        IconName::AiOpenAi | IconName::AiOpenAiCompat => Some(hsla(0.456, 0.65, 0.48, 1.0)),
+        IconName::AiDeepSeek => Some(hsla(0.592, 0.72, 0.59, 1.0)),
+        IconName::AiMistral => Some(hsla(0.083, 0.88, 0.55, 1.0)),
+        IconName::AiOllama => Some(hsla(0.417, 0.55, 0.48, 1.0)),
+        IconName::AiBedrock => Some(hsla(0.097, 0.90, 0.52, 1.0)),
+        IconName::AiOpenRouter => Some(hsla(0.717, 0.65, 0.58, 1.0)),
+        IconName::AiLmStudio => Some(hsla(0.736, 0.60, 0.58, 1.0)),
+        IconName::Copilot => Some(hsla(0.589, 0.82, 0.55, 1.0)),
+        _ => None,
+    }
+}
 
 enum ModelIcon {
     Name(IconName),
@@ -117,12 +134,7 @@ impl ModelSelectorListItem {
 
 impl RenderOnce for ModelSelectorListItem {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        let model_icon_color = if self.is_selected {
-            Color::Accent
-        } else {
-            Color::Muted
-        };
-
+        let is_selected = self.is_selected;
         let is_favorite = self.is_favorite;
 
         ListItem::new(self.index)
@@ -135,11 +147,21 @@ impl RenderOnce for ModelSelectorListItem {
                     .gap_1p5()
                     .when_some(self.icon, |this, icon| {
                         this.child(
+                            // [fork] brand colors for AI provider icons
                             match icon {
-                                ModelIcon::Name(icon_name) => Icon::new(icon_name),
-                                ModelIcon::Path(icon_path) => Icon::from_external_svg(icon_path),
+                                ModelIcon::Name(icon_name) => {
+                                    let color = if is_selected {
+                                        Color::Accent
+                                    } else {
+                                        model_icon_brand_color(icon_name)
+                                            .map(Color::Custom)
+                                            .unwrap_or(Color::Muted)
+                                    };
+                                    Icon::new(icon_name).color(color)
+                                }
+                                ModelIcon::Path(icon_path) => Icon::from_external_svg(icon_path)
+                                    .color(if is_selected { Color::Accent } else { Color::Muted }),
                             }
-                            .color(model_icon_color)
                             .size(IconSize::Small),
                         )
                     })

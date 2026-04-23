@@ -4620,7 +4620,15 @@ impl ThreadView {
                 let mut is_blank = true;
                 let is_last = entry_ix + 1 == total_entries;
 
-                let style = MarkdownStyle::themed(MarkdownFont::Agent, window, cx);
+                // [fork] dim last assistant message text while response is streaming in
+                let style = {
+                    let base = MarkdownStyle::themed(MarkdownFont::Agent, window, cx);
+                    if is_last && self.generating_indicator_in_list {
+                        base.with_muted_text(cx)
+                    } else {
+                        base
+                    }
+                };
                 let message_body = v_flex()
                     .w_full()
                     .gap_3()

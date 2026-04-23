@@ -37,7 +37,7 @@ use crate::{
     ui::EndTrialUpsell,
 };
 use crate::{
-    Agent, AgentInitialContent, ExternalSourcePrompt, NewExternalAgentThread,
+    Agent, AgentInitialContent, ExternalSourcePrompt, NewClaudeTerminal, NewExternalAgentThread,
     NewNativeAgentThreadFromSummary,
 };
 use crate::{DEFAULT_THREAD_TITLE, ui::AcpOnboardingModal};
@@ -70,6 +70,7 @@ use remote::RemoteConnectionOptions;
 use rules_library::{RulesLibrary, open_rules_library};
 use settings::TerminalDockPosition;
 use settings::{Settings, update_settings_file};
+use task::{RevealStrategy, RevealTarget, SpawnInTerminal, TaskId};
 use terminal::terminal_settings::TerminalSettings;
 use terminal_view::{TerminalView, terminal_panel::TerminalPanel};
 use theme_settings::ThemeSettings;
@@ -212,6 +213,10 @@ pub fn init(cx: &mut App) {
                             panel.activate_draft(id, true, window, cx);
                         });
                     }
+                })
+                // [fork] spawn claude CLI in terminal tab from agent panel
+                .register_action(|workspace, _: &NewClaudeTerminal, window, cx| {
+                    AgentPanel::open_claude_terminal(workspace, window, cx);
                 })
                 .register_action(|workspace, action: &OpenRulesLibrary, window, cx| {
                     if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
@@ -814,6 +819,7 @@ pub struct AgentPanel {
     previous_view: Option<ActiveView>,
     background_threads: HashMap<acp::SessionId, Entity<ConversationView>>,
     draft_threads: HashMap<DraftId, Entity<ConversationView>>,
+    draft_scopes: HashMap<DraftId, PathList>, // [fork] per-folder scope tracking
     new_thread_menu_handle: PopoverMenuHandle<ContextMenu>,
     start_thread_in_menu_handle: PopoverMenuHandle<ThreadWorktreePicker>,
     thread_branch_menu_handle: PopoverMenuHandle<ThreadBranchPicker>,
@@ -1193,6 +1199,7 @@ impl AgentPanel {
             previous_view: None,
             background_threads: HashMap::default(),
             draft_threads: HashMap::default(),
+            draft_scopes: HashMap::default(), // [fork] per-folder scope tracking
             new_thread_menu_handle: PopoverMenuHandle::default(),
             start_thread_in_menu_handle: PopoverMenuHandle::default(),
             thread_branch_menu_handle: PopoverMenuHandle::default(),
@@ -1365,6 +1372,7 @@ impl AgentPanel {
     /// the active view — the caller should activate something else first.
     pub fn remove_draft(&mut self, id: DraftId) {
         self.draft_threads.remove(&id);
+        self.draft_scopes.remove(&id); // [fork] per-folder scope tracking
     }
 
     /// Returns the DraftId of the currently active draft, if the active
@@ -1381,6 +1389,11 @@ impl AgentPanel {
         let mut ids: Vec<DraftId> = self.draft_threads.keys().copied().collect();
         ids.sort_by_key(|id| std::cmp::Reverse(id.0));
         ids
+    }
+
+    // [fork] per-folder scope tracking
+    pub fn draft_scope(&self, id: DraftId) -> Option<&PathList> {
+        self.draft_scopes.get(&id)
     }
 
     /// Returns the text from a draft's message editor, or `None` if the
@@ -1408,6 +1421,49 @@ impl AgentPanel {
         editor.update(cx, |editor, cx| {
             editor.clear(window, cx);
         });
+    }
+
+    // [fork] per-folder scope tracking
+    /// Creates a new thread scoped to the given `PathList`.
+    ///
+    /// Called from the sidebar when the user creates a thread from a specific
+    /// project section, bypassing the scope picker. Returns the `DraftId` for
+    /// the newly created draft so the sidebar can track it in `active_entry`.
+    pub fn new_thread_with_scope(
+        &mut self,
+        scope: PathList,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> DraftId {
+        self.reset_start_thread_in_to_default(cx);
+        let initial_content = self.take_active_draft_initial_content(cx);
+        let id = DraftId::next(cx);
+        let workspace = self.workspace.clone();
+        let project = self.project.clone();
+        let fs = self.fs.clone();
+        let thread_store = self.thread_store.clone();
+        let agent = if self.project.read(cx).is_via_collab() {
+            Agent::NativeAgent
+        } else {
+            self.selected_agent.clone()
+        };
+        let server = agent.server(fs, thread_store);
+        let conversation_view = self.create_agent_thread(
+            server,
+            None,
+            Some(scope.clone()),
+            None,
+            initial_content,
+            workspace,
+            project,
+            agent,
+            window,
+            cx,
+        );
+        self.draft_threads.insert(id, conversation_view.clone());
+        self.draft_scopes.insert(id, scope); // [fork] per-folder scope tracking
+        self.set_active_view(ActiveView::AgentThread { conversation_view }, true, window, cx);
+        id
     }
 
     fn take_active_draft_initial_content(
@@ -1482,6 +1538,37 @@ impl AgentPanel {
             })
         })
         .detach_and_log_err(cx);
+    }
+
+    // [fork] spawn claude CLI in terminal tab from agent panel
+    fn open_claude_terminal(
+        workspace: &mut Workspace,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        let working_directory = workspace.project().read(cx).first_project_directory(cx);
+
+        let spawn_task = SpawnInTerminal {
+            id: TaskId("claude-terminal".into()),
+            label: "claude".into(),
+            full_label: "claude".into(),
+            command: Some("claude".into()),
+            command_label: "claude".into(),
+            cwd: working_directory,
+            use_new_terminal: true,
+            allow_concurrent_runs: true,
+            reveal: RevealStrategy::Always,
+            reveal_target: RevealTarget::Center,
+            ..Default::default()
+        };
+
+        if let Some(terminal_panel) = workspace.panel::<TerminalPanel>(cx) {
+            terminal_panel
+                .update(cx, |panel, cx| {
+                    panel.spawn_task(&spawn_task, window, cx)
+                })
+                .detach_and_log_err(cx);
+        }
     }
 
     fn external_thread(
@@ -2030,6 +2117,33 @@ impl AgentPanel {
         self.background_threads.contains_key(session_id)
     }
 
+    // [fork] close agent session on archive to free agent-side memory
+    pub fn close_agent_session(&self, session_id: acp::SessionId, cx: &mut Context<Self>) {
+        let Some(metadata) = ThreadMetadataStore::try_global(cx)
+            .and_then(|store| store.read(cx).entry(&session_id).cloned())
+        else {
+            return;
+        };
+        let agent = Agent::from(metadata.agent_id.clone());
+        let fs = <dyn Fs>::global(cx);
+        let thread_store = ThreadStore::global(cx);
+        let task = self.connection_store.update(cx, |store, cx| {
+            store
+                .request_connection(agent.clone(), agent.server(fs, thread_store), cx)
+                .read(cx)
+                .wait_for_connection()
+        });
+        cx.spawn(async move |_this, cx| {
+            let state = task.await?;
+            if state.connection.supports_close_session() {
+                cx.update(|cx| state.connection.clone().close_session(&session_id, cx))
+                    .await?;
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
     pub fn cancel_thread(&self, session_id: &acp::SessionId, cx: &mut Context<Self>) -> bool {
         let conversation_views = self
             .active_conversation_view()
@@ -2307,6 +2421,7 @@ impl AgentPanel {
                         // sidebar stops showing a stale draft entry.
                         if let Some(draft_id) = this.active_draft_id() {
                             this.draft_threads.remove(&draft_id);
+                            this.draft_scopes.remove(&draft_id); // [fork] per-folder scope tracking
                         }
                         let session_id = view.read(cx).thread.read(cx).session_id().clone();
                         cx.emit(AgentPanelEvent::MessageSentOrQueued { session_id });
@@ -3804,6 +3919,28 @@ impl AgentPanel {
             })
     }
 
+    // [fork] claude terminal button
+    fn render_claude_terminal_button(
+        &self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let focus_handle = self.focus_handle(cx);
+        IconButton::new("new-claude-terminal", IconName::TerminalAlt)
+            .icon_size(IconSize::Small)
+            .on_click(cx.listener(|_, _, window, cx| {
+                window.dispatch_action(Box::new(NewClaudeTerminal), cx);
+            }))
+            .tooltip(move |_window, cx| {
+                Tooltip::for_action_in(
+                    "Open Claude Terminal",
+                    &NewClaudeTerminal,
+                    &focus_handle,
+                    cx,
+                )
+            })
+    }
+
     fn project_has_git_repository(&self, cx: &App) -> bool {
         !self.project.read(cx).repositories(cx).is_empty()
     }
@@ -4277,6 +4414,8 @@ impl AgentPanel {
                         .gap_1()
                         .pl_1()
                         .pr_1()
+                        // [fork] claude terminal button
+                        .child(self.render_claude_terminal_button(window, cx))
                         .child(full_screen_button)
                         .child(self.render_panel_options_menu(window, cx)),
                 )
@@ -4323,6 +4462,8 @@ impl AgentPanel {
                         .pl_1()
                         .pr_1()
                         .child(new_thread_menu)
+                        // [fork] claude terminal button
+                        .child(self.render_claude_terminal_button(window, cx))
                         .child(full_screen_button)
                         .child(self.render_panel_options_menu(window, cx)),
                 )

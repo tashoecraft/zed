@@ -81,6 +81,57 @@ impl FileIcons {
         this.get_icon_for_type("default", cx)
     }
 
+    // [fork] file type coloring in project panel
+    pub fn get_icon_type(path: &Path, cx: &App) -> Option<SharedString> {
+        let this = Self::get(cx);
+
+        let get_type_from_suffix = |suffix: &str| -> Option<SharedString> {
+            this.icon_theme
+                .file_stems
+                .get(suffix)
+                .or_else(|| this.icon_theme.file_suffixes.get(suffix))
+                .map(|typ| SharedString::from(typ.clone()))
+        };
+
+        if let Some(mut name) = path.file_name().and_then(|n| n.to_str()) {
+            let maybe_type = get_type_from_suffix(name);
+            if maybe_type.is_some() {
+                return maybe_type;
+            }
+            while let Some((_, suffix)) = name.split_once('.') {
+                let maybe_type = get_type_from_suffix(suffix);
+                if maybe_type.is_some() {
+                    return maybe_type;
+                }
+                name = suffix;
+            }
+        }
+
+        if let Some(suffix) = path.multiple_extensions() {
+            let maybe_type = get_type_from_suffix(suffix.as_str());
+            if maybe_type.is_some() {
+                return maybe_type;
+            }
+        }
+
+        if let Some(suffix) = path.extension_or_hidden_file_name() {
+            let maybe_type = get_type_from_suffix(suffix);
+            if maybe_type.is_some() {
+                return maybe_type;
+            }
+        }
+
+        let extension = path.extension().and_then(|ext| ext.to_str());
+        if let Some(extension) = extension {
+            let maybe_type = get_type_from_suffix(extension);
+            if maybe_type.is_some() {
+                return maybe_type;
+            }
+        }
+
+        Some("default".into())
+    }
+
     fn default_icon_theme(cx: &App) -> Option<Arc<IconTheme>> {
         let theme_registry = ThemeRegistry::global(cx);
         theme_registry.default_icon_theme().ok()
