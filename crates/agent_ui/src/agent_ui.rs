@@ -247,6 +247,12 @@ pub struct NewExternalAgentThread {
     agent: Option<Agent>,
 }
 
+/// Opens a new terminal tab pre-loaded with the `claude` CLI.
+#[derive(Default, Clone, PartialEq, Deserialize, JsonSchema, Action)]
+#[action(namespace = agent)]
+#[serde(deny_unknown_fields)]
+pub struct NewClaudeTerminal;
+
 #[derive(Clone, PartialEq, Deserialize, JsonSchema, Action)]
 #[action(namespace = agent)]
 #[serde(deny_unknown_fields)]

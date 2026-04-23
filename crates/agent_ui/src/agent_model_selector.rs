@@ -1,7 +1,7 @@
 use crate::{
     ModelUsageContext,
     language_model_selector::{LanguageModelSelector, language_model_selector},
-    ui::ModelSelectorTooltip,
+    ui::{ModelSelectorTooltip, model_icon_brand_color},
 };
 use fs::Fs;
 use gpui::{Entity, FocusHandle, SharedString};
@@ -115,13 +115,22 @@ impl Render for AgentModelSelector {
             Button::new("active-model", model_name)
                 .label_size(LabelSize::Small)
                 .color(color)
+                // [fork] brand colors for AI provider icons
                 .when_some(provider_icon, |this, icon| {
                     this.start_icon(
                         match icon {
-                            IconOrSvg::Svg(path) => Icon::from_external_svg(path),
-                            IconOrSvg::Icon(name) => Icon::new(name),
+                            IconOrSvg::Svg(path) => Icon::from_external_svg(path).color(color),
+                            IconOrSvg::Icon(name) => {
+                                let icon_color = if self.menu_handle.is_deployed() {
+                                    Color::Accent
+                                } else {
+                                    model_icon_brand_color(name)
+                                        .map(Color::Custom)
+                                        .unwrap_or(Color::Muted)
+                                };
+                                Icon::new(name).color(icon_color)
+                            }
                         }
-                        .color(color)
                         .size(IconSize::XSmall),
                     )
                 })
