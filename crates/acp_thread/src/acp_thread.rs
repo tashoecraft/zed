@@ -2227,6 +2227,9 @@ impl AcpThread {
     ) -> BoxFuture<'static, Result<Option<acp::PromptResponse>>> {
         self.clear_completed_plan_entries(cx);
         self.had_error = false;
+        // [fork] Buffer snapshots are only needed within a single turn for read-write
+        // consistency. Clear them here so they don't accumulate across the session.
+        self.shared_buffers.clear();
 
         let (tx, rx) = oneshot::channel();
         let cancel_task = self.cancel(cx);

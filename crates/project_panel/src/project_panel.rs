@@ -1,4 +1,5 @@
 pub mod project_panel_settings;
+mod file_type_colors;
 mod undo;
 mod utils;
 
@@ -279,6 +280,7 @@ struct EntryDetails {
     is_cut: bool,
     sticky: Option<StickyDetails>,
     filename_text_color: Color,
+    icon_color: Color,
     diagnostic_severity: Option<DiagnosticSeverity>,
     diagnostic_count: Option<DiagnosticCount>,
     git_status: GitSummary,
@@ -5290,6 +5292,7 @@ impl ProjectPanel {
         }
 
         let filename_text_color = details.filename_text_color;
+        let icon_color = details.icon_color;
         let diagnostic_severity = details.diagnostic_severity;
         let diagnostic_count = details.diagnostic_count;
         let item_colors = get_item_color(is_sticky, cx);
@@ -5808,7 +5811,7 @@ impl ProjectPanel {
                                 .unwrap_or(false);
                             div().child(
                                 DecoratedIcon::new(
-                                    Icon::from_path(icon.clone()).color(Color::Muted),
+                                    Icon::from_path(icon.clone()).color(icon_color),
                                     Some(
                                         IconDecoration::new(
                                             if kind.is_file() {
@@ -5835,7 +5838,7 @@ impl ProjectPanel {
                                 .into_any_element(),
                             )
                         } else {
-                            h_flex().child(Icon::from_path(icon.to_string()).color(Color::Muted))
+                            h_flex().child(Icon::from_path(icon.to_string()).color(icon_color))
                         }
                     } else if let Some((icon_name, color)) =
                         entry_diagnostic_aware_icon_name_and_color(diagnostic_severity)
@@ -6216,6 +6219,20 @@ impl ProjectPanel {
         let filename_text_color =
             entry_git_aware_label_color(git_status, entry.is_ignored, is_marked);
 
+        // [fork] file type coloring in project panel
+        let icon_color = if entry.is_ignored {
+            Color::Ignored
+        } else if entry.kind.is_file() {
+            FileIcons::get_icon_type(entry.path.as_std_path(), cx)
+                .and_then(|icon_type| {
+                    file_type_colors::file_type_icon_color(icon_type.as_ref())
+                })
+                .map(Color::Custom)
+                .unwrap_or(Color::Muted)
+        } else {
+            Color::Muted
+        };
+
         let is_cut = self
             .clipboard
             .as_ref()
@@ -6236,6 +6253,7 @@ impl ProjectPanel {
             is_cut,
             sticky,
             filename_text_color,
+            icon_color,
             diagnostic_severity,
             diagnostic_count,
             git_status,
