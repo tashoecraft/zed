@@ -903,3 +903,37 @@ async fn test_open_project_closes_empty_workspace_but_not_non_empty_ones(cx: &mu
         .unwrap();
     assert!(workspace_a.read_with(cx, |workspace, _cx| workspace.session_id().is_some()),);
 }
+
+// [fork] per-folder scope lookup
+#[gpui::test]
+async fn test_workspace_containing_paths(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree("/", json!({"A": {}, "B": {}})).await;
+
+    let project = Project::test(fs, ["/A".as_ref(), "/B".as_ref()], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+
+    // open_sidebar moves the workspace from transient into the workspaces vec,
+    // required before workspace_containing_paths can find it.
+    multi_workspace.update(cx, |mw, cx| {
+        mw.open_sidebar(cx);
+    });
+
+    cx.read(|cx| {
+        let mw = multi_workspace.read(cx);
+        let a_paths = PathList::new(&[PathBuf::from("/A")]);
+        let b_paths = PathList::new(&[PathBuf::from("/B")]);
+        let ab_paths = PathList::new(&[PathBuf::from("/A"), PathBuf::from("/B")]);
+
+        // Sub-path keys find the workspace.
+        assert!(mw.workspace_containing_paths(&a_paths, None, cx).is_some());
+        assert!(mw.workspace_containing_paths(&b_paths, None, cx).is_some());
+        // Combined key also finds it.
+        assert!(mw.workspace_containing_paths(&ab_paths, None, cx).is_some());
+        // Unrelated path returns None.
+        let c_paths = PathList::new(&[PathBuf::from("/C")]);
+        assert!(mw.workspace_containing_paths(&c_paths, None, cx).is_none());
+    });
+}
