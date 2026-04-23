@@ -972,6 +972,7 @@ impl MultiWorkspace {
             .cloned()
     }
 
+    // [fork] per-folder scope lookup
     /// Finds a workspace whose root paths are a superset of `path_list`.
     ///
     /// Tries an exact match first so a standalone `{project-a}` workspace

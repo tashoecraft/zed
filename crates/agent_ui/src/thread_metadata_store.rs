@@ -517,6 +517,7 @@ impl ThreadMetadataStore {
             .filter(|s| !s.archived)
     }
 
+    // [fork] per-folder scope sections
     /// Returns all non-archived threads whose `folder_paths` is a subset of
     /// `workspace_paths`, grouped by their `folder_paths`.
     ///
@@ -1005,7 +1006,6 @@ impl ThreadMetadataStore {
         match event {
             AcpThreadEvent::NewEntry
             | AcpThreadEvent::TitleUpdated
-            | AcpThreadEvent::EntryUpdated(_)
             | AcpThreadEvent::EntriesRemoved(_)
             | AcpThreadEvent::ToolAuthorizationRequested(_)
             | AcpThreadEvent::ToolAuthorizationReceived(_)
@@ -1061,7 +1061,8 @@ impl ThreadMetadataStore {
 
                 self.save(metadata, cx);
             }
-            AcpThreadEvent::TokenUsageUpdated
+            AcpThreadEvent::EntryUpdated(_)
+            | AcpThreadEvent::TokenUsageUpdated
             | AcpThreadEvent::SubagentSpawned(_)
             | AcpThreadEvent::PromptCapabilitiesUpdated
             | AcpThreadEvent::AvailableCommandsUpdated(_)
@@ -1196,6 +1197,7 @@ impl ThreadMetadataDb {
         .await
     }
 
+    // [fork] per-folder scope sections — test isolation
     #[cfg(any(test, feature = "test-support"))]
     pub async fn clear_all(&self) -> anyhow::Result<()> {
         self.write(move |conn| {

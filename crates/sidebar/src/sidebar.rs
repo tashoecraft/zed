@@ -949,7 +949,7 @@ impl Sidebar {
         let thread_store = ThreadMetadataStore::global(cx);
         let mut scopes: Vec<PathList> = thread_store
             .read(cx)
-            .threads_scoped_within(workspace_paths)
+            .threads_scoped_within(workspace_paths) // [fork] per-folder scope sections
             .into_keys()
             .cloned()
             .filter(|scope| {
@@ -1051,7 +1051,7 @@ impl Sidebar {
             if let Some(panel) = active_ws.read(cx).panel::<AgentPanel>(cx) {
                 let panel = panel.read(cx);
                 if let Some(draft_id) = panel.active_draft_id() {
-                    let scope = panel.draft_scope(draft_id).cloned();
+                    let scope = panel.draft_scope(draft_id).cloned(); // [fork] per-folder scope tracking
                     self.active_entry = Some(ActiveEntry::Draft {
                         id: draft_id,
                         scope,
@@ -1489,7 +1489,7 @@ impl Sidebar {
                         if let Some(panel) = ws.read(cx).panel::<AgentPanel>(cx) {
                             let panel_ref = panel.read(cx);
                             for draft_id in panel_ref.draft_ids() {
-                                let belongs_to_section = match panel_ref.draft_scope(draft_id) {
+                                let belongs_to_section = match panel_ref.draft_scope(draft_id) { // [fork] per-folder scope tracking
                                     Some(scope) => scope == section_key.path_list(),
                                     None => section_key.path_list() == group_key.path_list(),
                                 };
@@ -3209,6 +3209,26 @@ impl Sidebar {
             store.archive(session_id, in_flight_archive, cx);
         });
 
+        // [fork] close agent session on archive to free agent-side memory
+        let workspace = thread_folder_paths
+            .and_then(|paths| {
+                self.multi_workspace
+                    .upgrade()
+                    .and_then(|mw| mw.read(cx).workspace_for_paths(paths, None, cx))
+            })
+            .or_else(|| {
+                self.multi_workspace
+                    .upgrade()
+                    .map(|mw| mw.read(cx).workspace().clone())
+            });
+        if let Some(workspace) = workspace {
+            if let Some(panel) = workspace.read(cx).panel::<AgentPanel>(cx) {
+                panel.update(cx, |panel, cx| {
+                    panel.close_agent_session(session_id.clone(), cx);
+                });
+            }
+        }
+
         let is_active = self
             .active_entry
             .as_ref()
@@ -4014,7 +4034,7 @@ impl Sidebar {
         let draft_id = workspace.update(cx, |ws, cx| {
             let panel = ws.panel::<AgentPanel>(cx)?;
             let id = panel.update(cx, |panel, cx| {
-                panel.new_thread_with_scope(scope.clone(), window, cx)
+                panel.new_thread_with_scope(scope.clone(), window, cx) // [fork] per-folder scope tracking
             });
             ws.focus_panel::<AgentPanel>(window, cx);
             Some(id)
@@ -4095,7 +4115,7 @@ impl Sidebar {
                     let draft_id = workspace.update(cx, |ws, cx| {
                         let panel = ws.panel::<AgentPanel>(cx)?;
                         let id = panel.update(cx, |panel, cx| {
-                            panel.new_thread_with_scope(scope.clone(), window, cx)
+                            panel.new_thread_with_scope(scope.clone(), window, cx) // [fork] per-folder scope tracking
                         });
                         ws.focus_panel::<AgentPanel>(window, cx);
                         Some(id)
@@ -4160,7 +4180,7 @@ impl Sidebar {
 
         let scope = workspace.update(cx, |ws, cx| {
             if let Some(panel) = ws.panel::<AgentPanel>(cx) {
-                let scope = panel.read(cx).draft_scope(draft_id).cloned();
+                let scope = panel.read(cx).draft_scope(draft_id).cloned(); // [fork] per-folder scope tracking
                 panel.update(cx, |panel, cx| {
                     panel.activate_draft(draft_id, true, window, cx);
                 });
@@ -4398,7 +4418,7 @@ impl Sidebar {
 
         if let Some(workspace) = self.multi_workspace.upgrade().and_then(|mw| {
             mw.read(cx)
-                .workspace_containing_paths(key.path_list(), key.host().as_ref(), cx)
+                .workspace_containing_paths(key.path_list(), key.host().as_ref(), cx) // [fork] per-folder scope lookup
         }) {
             multi_workspace.update(cx, |multi_workspace, cx| {
                 multi_workspace.activate(workspace, window, cx);
