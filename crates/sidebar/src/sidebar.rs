@@ -16,9 +16,9 @@ use agent_ui::{
 use chrono::{DateTime, Utc};
 use editor::Editor;
 use gpui::{
-    Action as _, AnyElement, App, Context, DismissEvent, Entity, FocusHandle, Focusable,
-    KeyContext, ListState, Pixels, Render, SharedString, Task, WeakEntity, Window, WindowHandle,
-    linear_color_stop, linear_gradient, list, prelude::*, px,
+    Action as _, AnyElement, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle,
+    Focusable, KeyContext, ListState, Pixels, Render, SharedString, Task, WeakEntity, Window,
+    WindowHandle, linear_color_stop, linear_gradient, list, prelude::*, px,
 };
 use menu::{
     Cancel, Confirm, SelectChild, SelectFirst, SelectLast, SelectNext, SelectParent, SelectPrevious,
@@ -123,6 +123,7 @@ enum ActiveEntry {
     },
     Draft {
         id: DraftId,
+        scope: Option<PathList>,
         workspace: Entity<Workspace>,
     },
 }
@@ -436,6 +437,135 @@ fn connect_remote(
     remote_connection::connect_with_modal(&modal_workspace, connection_options, window, cx)
 }
 
+enum ScopePickerEvent {
+    Confirmed {
+        workspace: Entity<Workspace>,
+        scope: PathList,
+    },
+}
+
+impl EventEmitter<ScopePickerEvent> for ScopePickerModal {}
+impl EventEmitter<DismissEvent> for ScopePickerModal {}
+
+struct ScopePickerModal {
+    focus_handle: FocusHandle,
+    /// Each entry is a (display label, path list) pair.
+    scopes: Vec<(SharedString, PathList)>,
+    selected_index: usize,
+    workspace: Entity<Workspace>,
+}
+
+impl ScopePickerModal {
+    fn new(
+        scopes: Vec<(SharedString, PathList)>,
+        workspace: Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus_handle = cx.focus_handle();
+        cx.on_focus_out(&focus_handle, window, |_this, _event, _window, cx| {
+            cx.emit(DismissEvent);
+        })
+        .detach();
+        Self {
+            focus_handle,
+            scopes,
+            selected_index: 0,
+            workspace,
+        }
+    }
+
+    fn confirm(&mut self, _: &Confirm, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((_, scope)) = self.scopes.get(self.selected_index) {
+            cx.emit(ScopePickerEvent::Confirmed {
+                workspace: self.workspace.clone(),
+                scope: scope.clone(),
+            });
+        }
+        cx.emit(DismissEvent);
+    }
+
+    fn cancel(&mut self, _: &Cancel, _window: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(DismissEvent);
+    }
+
+    fn select_next(&mut self, _: &SelectNext, _window: &mut Window, cx: &mut Context<Self>) {
+        if !self.scopes.is_empty() {
+            self.selected_index = (self.selected_index + 1) % self.scopes.len();
+            cx.notify();
+        }
+    }
+
+    fn select_previous(
+        &mut self,
+        _: &SelectPrevious,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.scopes.is_empty() {
+            self.selected_index =
+                (self.selected_index + self.scopes.len() - 1) % self.scopes.len();
+            cx.notify();
+        }
+    }
+}
+
+impl Focusable for ScopePickerModal {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for ScopePickerModal {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let scope_items: Vec<AnyElement> = self
+            .scopes
+            .iter()
+            .enumerate()
+            .map(|(ix, (label, scope))| {
+                let is_selected = ix == self.selected_index;
+                let scope = scope.clone();
+                div()
+                    .id(ix)
+                    .px_2()
+                    .py_1()
+                    .cursor_pointer()
+                    .rounded_md()
+                    .when(is_selected, |el| el.bg(cx.theme().colors().element_selected))
+                    .hover(|el| el.bg(cx.theme().colors().element_hover))
+                    .child(Label::new(label.clone()).size(LabelSize::Small))
+                    .on_click({
+                        let workspace = self.workspace.clone();
+                        cx.listener(move |_this, _event, _window, cx| {
+                            cx.emit(ScopePickerEvent::Confirmed {
+                                workspace: workspace.clone(),
+                                scope: scope.clone(),
+                            });
+                            cx.emit(DismissEvent);
+                        })
+                    })
+                    .into_any_element()
+            })
+            .collect();
+
+        div()
+            .key_context("ScopePicker")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::confirm))
+            .on_action(cx.listener(Self::cancel))
+            .on_action(cx.listener(Self::select_next))
+            .on_action(cx.listener(Self::select_previous))
+            .bg(cx.theme().colors().elevated_surface_background)
+            .border_1()
+            .border_color(cx.theme().colors().border)
+            .rounded_md()
+            .shadow_md()
+            .p_1()
+            .w_full()
+            .children(scope_items)
+    }
+}
+
 /// The sidebar re-derives its entire entry list from scratch on every
 /// change via `update_entries` → `rebuild_contents`. Avoid adding
 /// incremental or inter-event coordination state — if something can
@@ -466,6 +596,8 @@ pub struct Sidebar {
     thread_last_message_sent_or_queued: HashMap<acp::SessionId, DateTime<Utc>>,
     thread_switcher: Option<Entity<ThreadSwitcher>>,
     _thread_switcher_subscriptions: Vec<gpui::Subscription>,
+    scope_picker: Option<Entity<ScopePickerModal>>,
+    _scope_picker_subscriptions: Vec<gpui::Subscription>,
     pending_remote_thread_activation: Option<acp::SessionId>,
     view: SidebarView,
     restoring_tasks: HashMap<acp::SessionId, Task<()>>,
@@ -582,6 +714,8 @@ impl Sidebar {
             thread_last_message_sent_or_queued: HashMap::new(),
             thread_switcher: None,
             _thread_switcher_subscriptions: Vec::new(),
+            scope_picker: None,
+            _scope_picker_subscriptions: Vec::new(),
             pending_remote_thread_activation: None,
             view: SidebarView::default(),
             restoring_tasks: HashMap::new(),
@@ -793,6 +927,56 @@ impl Sidebar {
         .detach_and_log_err(cx);
     }
 
+    /// Returns the ordered list of section scopes to display for a workspace group.
+    ///
+    /// For single-folder workspaces, returns a vec containing just the workspace's
+    /// path list. For multi-folder workspaces, returns one entry per unique scope
+    /// found in the thread metadata store (individual root paths, combined paths, etc.).
+    /// If there are no scoped threads, falls back to the combined group key so the
+    /// group always has at least one visible section header.
+    /// Scopes are sorted: fewest paths first, then lexicographically.
+    fn section_scopes_for_group(
+        group_key: &ProjectGroupKey,
+        other_group_keys: &[&ProjectGroupKey],
+        cx: &App,
+    ) -> Vec<ProjectGroupKey> {
+        let workspace_paths = group_key.path_list();
+
+        if workspace_paths.paths().len() <= 1 {
+            return vec![group_key.clone()];
+        }
+
+        let thread_store = ThreadMetadataStore::global(cx);
+        let mut scopes: Vec<PathList> = thread_store
+            .read(cx)
+            .threads_scoped_within(workspace_paths) // [fork] per-folder scope sections
+            .into_keys()
+            .cloned()
+            .filter(|scope| {
+                scope == workspace_paths
+                    || !other_group_keys
+                        .iter()
+                        .any(|k| k.path_list() == scope)
+            })
+            .collect();
+
+        if scopes.is_empty() {
+            return vec![group_key.clone()];
+        }
+
+        scopes.sort_by(|a, b| {
+            a.paths()
+                .len()
+                .cmp(&b.paths().len())
+                .then_with(|| a.paths().cmp(b.paths()))
+        });
+
+        scopes
+            .into_iter()
+            .map(|paths| ProjectGroupKey::new(group_key.host(), paths))
+            .collect()
+    }
+
     fn open_workspace_and_create_draft(
         &mut self,
         project_group_key: &ProjectGroupKey,
@@ -822,7 +1006,7 @@ impl Sidebar {
         cx.spawn_in(window, async move |this, cx| {
             let workspace = task.await?;
             this.update_in(cx, |this, window, cx| {
-                this.create_new_thread(&workspace, window, cx);
+                this.create_new_thread(&workspace, None, window, cx);
             })?;
             anyhow::Ok(())
         })
@@ -867,8 +1051,10 @@ impl Sidebar {
             if let Some(panel) = active_ws.read(cx).panel::<AgentPanel>(cx) {
                 let panel = panel.read(cx);
                 if let Some(draft_id) = panel.active_draft_id() {
+                    let scope = panel.draft_scope(draft_id).cloned(); // [fork] per-folder scope tracking
                     self.active_entry = Some(ActiveEntry::Draft {
                         id: draft_id,
+                        scope,
                         workspace: active_ws.clone(),
                     });
                 } else if let Some(session_id) = panel
@@ -929,6 +1115,50 @@ impl Sidebar {
 
         let groups: Vec<_> = mw.project_groups(cx).collect();
 
+        // Validate the active draft scope: if the workspace's group key changed
+        // (e.g., after AddWorktreeToProject), the preserved scope may no longer
+        // correspond to any section. Reset it to the current full group key so
+        // the DraftThread entry can always be found under a matching section.
+        if let Some(active_ws) = &active_workspace {
+            let needs_scope_reset =
+                if let Some(ActiveEntry::Draft { workspace: draft_ws, scope: Some(scope), .. }) = &self.active_entry {
+                    if draft_ws == active_ws {
+                        let current_key =
+                            mw.project_group_key_for_workspace(active_ws, cx);
+                        let other_group_keys: Vec<&ProjectGroupKey> = groups
+                            .iter()
+                            .map(|(k, _)| k)
+                            .filter(|k| *k != &current_key)
+                            .collect();
+                        let section_keys = Self::section_scopes_for_group(
+                            &current_key,
+                            &other_group_keys,
+                            cx,
+                        );
+                        !section_keys.iter().any(|k| k.path_list() == scope)
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+
+            if needs_scope_reset {
+                let current_paths = mw
+                    .project_group_key_for_workspace(active_ws, cx)
+                    .path_list()
+                    .clone();
+                if let Some(ActiveEntry::Draft { id, .. }) = &self.active_entry {
+                    let id = *id;
+                    self.active_entry = Some(ActiveEntry::Draft {
+                        id,
+                        scope: Some(current_paths),
+                        workspace: active_ws.clone(),
+                    });
+                }
+            }
+        }
+
         let mut all_paths: Vec<PathBuf> = groups
             .iter()
             .flat_map(|(key, _)| key.path_list().paths().iter().cloned())
@@ -947,54 +1177,81 @@ impl Sidebar {
                 continue;
             }
 
-            let label = group_key.display_name(&path_detail_map);
-
-            let is_collapsed = self.collapsed_groups.contains(&group_key);
-            let should_load_threads = !is_collapsed || !query.is_empty();
-
             let is_active = active_workspace
                 .as_ref()
                 .is_some_and(|active| group_workspaces.contains(active));
 
             // Collect live thread infos from all workspaces in this group.
+            // Kept at the group level so it's available across all section iterations.
             let live_infos: Vec<_> = group_workspaces
                 .iter()
                 .flat_map(|ws| all_thread_infos_for_workspace(ws, cx))
                 .collect();
 
-            let mut threads: Vec<ThreadEntry> = Vec::new();
-            let mut has_running_threads = false;
-            let mut waiting_thread_count: usize = 0;
+            let other_group_keys: Vec<&ProjectGroupKey> = groups
+                .iter()
+                .map(|(k, _)| k)
+                .filter(|k| *k != group_key)
+                .collect();
+            let section_keys =
+                Self::section_scopes_for_group(&group_key, &other_group_keys, cx);
+            // When multiple scope-sections exist for a group, threads are partitioned
+            // by folder_paths. Using entries_for_main_worktree_path (which indexes by
+            // the combined workspace key) would incorrectly show all group threads in
+            // every section. In the multi-section case we use entries_for_path only.
+            let is_multi_section = section_keys.len() > 1;
 
-            if should_load_threads {
-                let mut seen_session_ids: HashSet<acp::SessionId> = HashSet::new();
-                let thread_store = ThreadMetadataStore::global(cx);
+            for section_key in &section_keys {
+                let label = section_key.display_name(&path_detail_map);
 
-                // Build a lookup from workspace root paths to their workspace
-                // entity, used to assign ThreadEntryWorkspace::Open for threads
-                // whose folder_paths match an open workspace.
-                let workspace_by_path_list: HashMap<PathList, &Entity<Workspace>> =
-                    group_workspaces
-                        .iter()
-                        .map(|ws| (workspace_path_list(ws, cx), ws))
-                        .collect();
+                let is_collapsed = self.collapsed_groups.contains(section_key);
+                let should_load_threads = !is_collapsed || !query.is_empty();
 
-                // Resolve a ThreadEntryWorkspace for a thread row. If any open
-                // workspace's root paths match the thread's folder_paths, use
-                // Open; otherwise use Closed.
-                let resolve_workspace = |row: &ThreadMetadata| -> ThreadEntryWorkspace {
-                    workspace_by_path_list
-                        .get(row.folder_paths())
-                        .map(|ws| ThreadEntryWorkspace::Open((*ws).clone()))
-                        .unwrap_or_else(|| ThreadEntryWorkspace::Closed {
+                let mut threads: Vec<ThreadEntry> = Vec::new();
+                let mut has_running_threads = false;
+                let mut waiting_thread_count: usize = 0;
+
+                if should_load_threads {
+                    let mut seen_session_ids: HashSet<acp::SessionId> = HashSet::new();
+                    let thread_store = ThreadMetadataStore::global(cx);
+
+                    // Build a lookup from workspace root paths to their workspace
+                    // entity, used to assign ThreadEntryWorkspace::Open for threads
+                    // whose folder_paths match an open workspace.
+                    let workspace_by_path_list: HashMap<PathList, &Entity<Workspace>> =
+                        group_workspaces
+                            .iter()
+                            .map(|ws| (workspace_path_list(ws, cx), ws))
+                            .collect();
+
+                    // Resolve a ThreadEntryWorkspace for a thread row. Tries an exact
+                    // match first, then a subset match for threads scoped to individual
+                    // roots within a multi-folder workspace.
+                    let resolve_workspace = |row: &ThreadMetadata| -> ThreadEntryWorkspace {
+                        if let Some(ws) = workspace_by_path_list.get(row.folder_paths()) {
+                            return ThreadEntryWorkspace::Open((*ws).clone());
+                        }
+                        if let Some(ws) = group_workspaces.iter().find(|ws| {
+                            let ws_paths = workspace_path_list(ws, cx);
+                            !row.folder_paths().paths().is_empty()
+                                && row
+                                    .folder_paths()
+                                    .paths()
+                                    .iter()
+                                    .all(|p| ws_paths.paths().contains(p))
+                        }) {
+                            return ThreadEntryWorkspace::Open(ws.clone());
+                        }
+                        ThreadEntryWorkspace::Closed {
                             folder_paths: row.folder_paths().clone(),
                             project_group_key: group_key.clone(),
-                        })
-                };
+                        }
+                    };
 
-                // Build a ThreadEntry from a metadata row.
-                let make_thread_entry =
-                    |row: ThreadMetadata, workspace: ThreadEntryWorkspace| -> ThreadEntry {
+                    // Build a ThreadEntry from a metadata row.
+                    let make_thread_entry = |row: ThreadMetadata,
+                                             workspace: ThreadEntryWorkspace|
+                     -> ThreadEntry {
                         let (icon, icon_from_external_svg) = resolve_agent_icon(&row.agent_id);
                         let worktrees = worktree_info_from_thread_paths(&row.worktree_paths);
                         ThreadEntry {
@@ -1012,238 +1269,263 @@ impl Sidebar {
                         }
                     };
 
-                // Main code path: one query per group via main_worktree_paths.
-                // The main_worktree_paths column is set on all new threads and
-                // points to the group's canonical paths regardless of which
-                // linked worktree the thread was opened in.
-                for row in thread_store
-                    .read(cx)
-                    .entries_for_main_worktree_path(group_key.path_list())
-                    .cloned()
-                {
-                    if !seen_session_ids.insert(row.session_id.clone()) {
-                        continue;
-                    }
-                    let workspace = resolve_workspace(&row);
-                    threads.push(make_thread_entry(row, workspace));
-                }
-
-                // Legacy threads did not have `main_worktree_paths` populated, so they
-                // must be queried by their `folder_paths`.
-
-                // Load any legacy threads for the main worktrees of this project group.
-                for row in thread_store
-                    .read(cx)
-                    .entries_for_path(group_key.path_list())
-                    .cloned()
-                {
-                    if !seen_session_ids.insert(row.session_id.clone()) {
-                        continue;
-                    }
-                    let workspace = resolve_workspace(&row);
-                    threads.push(make_thread_entry(row, workspace));
-                }
-
-                // Load any legacy threads for any single linked wortree of this project group.
-                let mut linked_worktree_paths = HashSet::new();
-                for workspace in group_workspaces {
-                    if workspace.read(cx).visible_worktrees(cx).count() != 1 {
-                        continue;
-                    }
-                    for snapshot in root_repository_snapshots(workspace, cx) {
-                        for linked_worktree in snapshot.linked_worktrees() {
-                            linked_worktree_paths.insert(linked_worktree.path.clone());
+                    // Main code path: query by section scope via main_worktree_paths.
+                    // For multi-section groups, skip this — entries_for_main_worktree_path
+                    // indexes by the combined workspace key, so it would return threads from
+                    // all scopes into every section. Multi-section groups use entries_for_path
+                    // exclusively to partition threads by their actual folder_paths scope.
+                    if !is_multi_section {
+                        for row in thread_store
+                            .read(cx)
+                            .entries_for_main_worktree_path(section_key.path_list())
+                            .cloned()
+                        {
+                            if !seen_session_ids.insert(row.session_id.clone()) {
+                                continue;
+                            }
+                            let workspace = resolve_workspace(&row);
+                            threads.push(make_thread_entry(row, workspace));
                         }
                     }
-                }
-                for path in linked_worktree_paths {
-                    let worktree_path_list = PathList::new(std::slice::from_ref(&path));
+
+                    // Legacy threads did not have `main_worktree_paths` populated, so
+                    // they must be queried by their `folder_paths`.
+                    // For multi-section groups, this is also the primary query path.
                     for row in thread_store
                         .read(cx)
-                        .entries_for_path(&worktree_path_list)
+                        .entries_for_path(section_key.path_list())
                         .cloned()
                     {
                         if !seen_session_ids.insert(row.session_id.clone()) {
                             continue;
                         }
-                        threads.push(make_thread_entry(
-                            row,
-                            ThreadEntryWorkspace::Closed {
-                                folder_paths: worktree_path_list.clone(),
-                                project_group_key: group_key.clone(),
-                            },
-                        ));
-                    }
-                }
-
-                // Build a lookup from live_infos and compute running/waiting
-                // counts in a single pass.
-                let mut live_info_by_session: HashMap<&acp::SessionId, &ActiveThreadInfo> =
-                    HashMap::new();
-                for info in &live_infos {
-                    live_info_by_session.insert(&info.session_id, info);
-                    if info.status == AgentThreadStatus::Running {
-                        has_running_threads = true;
-                    }
-                    if info.status == AgentThreadStatus::WaitingForConfirmation {
-                        waiting_thread_count += 1;
-                    }
-                }
-
-                // Merge live info into threads and update notification state
-                // in a single pass.
-                for thread in &mut threads {
-                    if let Some(info) = live_info_by_session.get(&thread.metadata.session_id) {
-                        thread.apply_active_info(info);
+                        let workspace = resolve_workspace(&row);
+                        threads.push(make_thread_entry(row, workspace));
                     }
 
-                    let session_id = &thread.metadata.session_id;
-
-                    let is_active_thread = self.active_entry.as_ref().is_some_and(|entry| {
-                        entry.is_active_thread(session_id)
-                            && active_workspace
-                                .as_ref()
-                                .is_some_and(|active| active == entry.workspace())
-                    });
-
-                    if thread.status == AgentThreadStatus::Completed
-                        && !is_active_thread
-                        && old_statuses.get(session_id) == Some(&AgentThreadStatus::Running)
-                    {
-                        notified_threads.insert(session_id.clone());
-                    }
-
-                    if is_active_thread && !thread.is_background {
-                        notified_threads.remove(session_id);
-                    }
-                }
-
-                threads.sort_by(|a, b| {
-                    let a_time = self
-                        .thread_last_message_sent_or_queued
-                        .get(&a.metadata.session_id)
-                        .copied()
-                        .or(a.metadata.created_at)
-                        .or(Some(a.metadata.updated_at));
-                    let b_time = self
-                        .thread_last_message_sent_or_queued
-                        .get(&b.metadata.session_id)
-                        .copied()
-                        .or(b.metadata.created_at)
-                        .or(Some(b.metadata.updated_at));
-                    b_time.cmp(&a_time)
-                });
-            } else {
-                for info in live_infos {
-                    if info.status == AgentThreadStatus::Running {
-                        has_running_threads = true;
-                    }
-                    if info.status == AgentThreadStatus::WaitingForConfirmation {
-                        waiting_thread_count += 1;
-                    }
-                }
-            }
-
-            let has_threads = if !threads.is_empty() {
-                true
-            } else {
-                let store = ThreadMetadataStore::global(cx).read(cx);
-                store
-                    .entries_for_main_worktree_path(group_key.path_list())
-                    .next()
-                    .is_some()
-                    || store
-                        .entries_for_path(group_key.path_list())
-                        .next()
-                        .is_some()
-            };
-
-            if !query.is_empty() {
-                let workspace_highlight_positions =
-                    fuzzy_match_positions(&query, &label).unwrap_or_default();
-                let workspace_matched = !workspace_highlight_positions.is_empty();
-
-                let mut matched_threads: Vec<ThreadEntry> = Vec::new();
-                for mut thread in threads {
-                    let title: &str = &thread.metadata.title;
-                    if let Some(positions) = fuzzy_match_positions(&query, title) {
-                        thread.highlight_positions = positions;
-                    }
-                    let mut worktree_matched = false;
-                    for worktree in &mut thread.worktrees {
-                        if let Some(positions) = fuzzy_match_positions(&query, &worktree.name) {
-                            worktree.highlight_positions = positions;
-                            worktree_matched = true;
+                    // Load any legacy threads for any single linked worktree within this group.
+                    // Only applies to single-folder workspaces (those with exactly one visible
+                    // worktree), which always produce a single section, so there is no risk of
+                    // loading linked worktree threads in the wrong section.
+                    let mut linked_worktree_paths = HashSet::new();
+                    for workspace in group_workspaces {
+                        if workspace.read(cx).visible_worktrees(cx).count() != 1 {
+                            continue;
+                        }
+                        for snapshot in root_repository_snapshots(workspace, cx) {
+                            for linked_worktree in snapshot.linked_worktrees() {
+                                linked_worktree_paths.insert(linked_worktree.path.clone());
+                            }
                         }
                     }
-                    if workspace_matched
-                        || !thread.highlight_positions.is_empty()
-                        || worktree_matched
-                    {
-                        matched_threads.push(thread);
+                    for path in linked_worktree_paths {
+                        let worktree_path_list = PathList::new(std::slice::from_ref(&path));
+                        for row in thread_store
+                            .read(cx)
+                            .entries_for_path(&worktree_path_list)
+                            .cloned()
+                        {
+                            if !seen_session_ids.insert(row.session_id.clone()) {
+                                continue;
+                            }
+                            threads.push(make_thread_entry(
+                                row,
+                                ThreadEntryWorkspace::Closed {
+                                    folder_paths: worktree_path_list.clone(),
+                                    project_group_key: group_key.clone(),
+                                },
+                            ));
+                        }
+                    }
+
+                    // Build a lookup from live_infos for this section's merge pass.
+                    let mut live_info_by_session: HashMap<&acp::SessionId, &ActiveThreadInfo> =
+                        HashMap::new();
+                    for info in &live_infos {
+                        live_info_by_session.insert(&info.session_id, info);
+                    }
+
+                    // Merge live info into threads and update running/waiting counts
+                    // and notification state in a single pass.
+                    for thread in &mut threads {
+                        if let Some(info) = live_info_by_session.get(&thread.metadata.session_id) {
+                            thread.apply_active_info(info);
+                        }
+
+                        let session_id = &thread.metadata.session_id;
+
+                        let is_active_thread = self.active_entry.as_ref().is_some_and(|entry| {
+                            entry.is_active_thread(session_id)
+                                && active_workspace
+                                    .as_ref()
+                                    .is_some_and(|active| active == entry.workspace())
+                        });
+
+                        if thread.status == AgentThreadStatus::Completed
+                            && !is_active_thread
+                            && old_statuses.get(session_id) == Some(&AgentThreadStatus::Running)
+                        {
+                            notified_threads.insert(session_id.clone());
+                        }
+
+                        if is_active_thread && !thread.is_background {
+                            notified_threads.remove(session_id);
+                        }
+
+                        if thread.status == AgentThreadStatus::Running {
+                            has_running_threads = true;
+                        }
+                        if thread.status == AgentThreadStatus::WaitingForConfirmation {
+                            waiting_thread_count += 1;
+                        }
+                    }
+
+                    threads.sort_by(|a, b| {
+                        let a_time = self
+                            .thread_last_message_sent_or_queued
+                            .get(&a.metadata.session_id)
+                            .copied()
+                            .or(a.metadata.created_at)
+                            .or(Some(a.metadata.updated_at));
+                        let b_time = self
+                            .thread_last_message_sent_or_queued
+                            .get(&b.metadata.session_id)
+                            .copied()
+                            .or(b.metadata.created_at)
+                            .or(Some(b.metadata.updated_at));
+                        b_time.cmp(&a_time)
+                    });
+                } else {
+                    // Section is collapsed: count running/waiting only for threads in this section.
+                    let thread_store = ThreadMetadataStore::global(cx);
+                    let section_session_ids: HashSet<acp::SessionId> = thread_store
+                        .read(cx)
+                        .entries_for_main_worktree_path(section_key.path_list())
+                        .chain(
+                            thread_store
+                                .read(cx)
+                                .entries_for_path(section_key.path_list()),
+                        )
+                        .map(|m| m.session_id.clone())
+                        .collect();
+                    for info in &live_infos {
+                        if section_session_ids.contains(&info.session_id) {
+                            if info.status == AgentThreadStatus::Running {
+                                has_running_threads = true;
+                            }
+                            if info.status == AgentThreadStatus::WaitingForConfirmation {
+                                waiting_thread_count += 1;
+                            }
+                        }
                     }
                 }
 
-                if matched_threads.is_empty() && !workspace_matched {
-                    continue;
-                }
+                let has_threads = if !threads.is_empty() {
+                    true
+                } else {
+                    let store = ThreadMetadataStore::global(cx).read(cx);
+                    store
+                        .entries_for_main_worktree_path(section_key.path_list())
+                        .next()
+                        .is_some()
+                        || store
+                            .entries_for_path(section_key.path_list())
+                            .next()
+                            .is_some()
+                };
 
-                project_header_indices.push(entries.len());
-                entries.push(ListEntry::ProjectHeader {
-                    key: group_key.clone(),
-                    label,
-                    highlight_positions: workspace_highlight_positions,
-                    has_running_threads,
-                    waiting_thread_count,
-                    is_active,
-                    has_threads,
-                });
+                if !query.is_empty() {
+                    let workspace_highlight_positions =
+                        fuzzy_match_positions(&query, &label).unwrap_or_default();
+                    let workspace_matched = !workspace_highlight_positions.is_empty();
 
-                for thread in matched_threads {
-                    current_session_ids.insert(thread.metadata.session_id.clone());
-                    entries.push(thread.into());
-                }
-            } else {
-                project_header_indices.push(entries.len());
-                entries.push(ListEntry::ProjectHeader {
-                    key: group_key.clone(),
-                    label,
-                    highlight_positions: Vec::new(),
-                    has_running_threads,
-                    waiting_thread_count,
-                    is_active,
-                    has_threads,
-                });
+                    let mut matched_threads: Vec<ThreadEntry> = Vec::new();
+                    for mut thread in threads {
+                        let title: &str = &thread.metadata.title;
+                        if let Some(positions) = fuzzy_match_positions(&query, title) {
+                            thread.highlight_positions = positions;
+                        }
+                        let mut worktree_matched = false;
+                        for worktree in &mut thread.worktrees {
+                            if let Some(positions) =
+                                fuzzy_match_positions(&query, &worktree.name)
+                            {
+                                worktree.highlight_positions = positions;
+                                worktree_matched = true;
+                            }
+                        }
+                        if workspace_matched
+                            || !thread.highlight_positions.is_empty()
+                            || worktree_matched
+                        {
+                            matched_threads.push(thread);
+                        }
+                    }
 
-                if is_collapsed {
-                    continue;
-                }
+                    if matched_threads.is_empty() && !workspace_matched {
+                        continue;
+                    }
 
-                // Emit DraftThread entries by reading draft IDs from
-                // each workspace's AgentPanel in this group.
-                {
-                    let mut group_draft_ids: Vec<(DraftId, Entity<Workspace>)> = Vec::new();
+                    project_header_indices.push(entries.len());
+                    entries.push(ListEntry::ProjectHeader {
+                        key: section_key.clone(),
+                        label,
+                        highlight_positions: workspace_highlight_positions,
+                        has_running_threads,
+                        waiting_thread_count,
+                        is_active,
+                        has_threads,
+                    });
+
+                    for thread in matched_threads {
+                        current_session_ids.insert(thread.metadata.session_id.clone());
+                        entries.push(thread.into());
+                    }
+                } else {
+                    // Collect draft IDs from each workspace's AgentPanel that
+                    // belong to this section (matched by scope).
+                    let mut section_draft_ids: Vec<(DraftId, Entity<Workspace>)> = Vec::new();
                     for ws in group_workspaces {
                         if let Some(panel) = ws.read(cx).panel::<AgentPanel>(cx) {
-                            let ids = panel.read(cx).draft_ids();
-
-                            for draft_id in ids {
-                                group_draft_ids.push((draft_id, ws.clone()));
+                            let panel_ref = panel.read(cx);
+                            for draft_id in panel_ref.draft_ids() {
+                                let belongs_to_section = match panel_ref.draft_scope(draft_id) { // [fork] per-folder scope tracking
+                                    Some(scope) => scope == section_key.path_list(),
+                                    None => section_key.path_list() == group_key.path_list(),
+                                };
+                                if belongs_to_section {
+                                    section_draft_ids.push((draft_id, ws.clone()));
+                                }
                             }
                         }
                     }
 
-                    // For empty groups with no drafts, emit a
-                    // placeholder DraftThread.
-                    if !has_threads && group_draft_ids.is_empty() {
+                    project_header_indices.push(entries.len());
+                    entries.push(ListEntry::ProjectHeader {
+                        key: section_key.clone(),
+                        label,
+                        highlight_positions: Vec::new(),
+                        has_running_threads,
+                        waiting_thread_count,
+                        is_active,
+                        has_threads,
+                    });
+
+                    if is_collapsed {
+                        continue;
+                    }
+
+                    if !has_threads && section_draft_ids.is_empty() {
+                        // Empty section: show a placeholder DraftThread so the
+                        // group is always actionable even before the first thread.
                         entries.push(ListEntry::DraftThread {
                             draft_id: None,
-                            key: group_key.clone(),
+                            key: section_key.clone(),
                             workspace: group_workspaces.first().cloned(),
                             worktrees: Vec::new(),
                         });
                     } else {
-                        for (draft_id, ws) in &group_draft_ids {
+                        for (draft_id, ws) in &section_draft_ids {
                             let ws_worktree_paths = ThreadWorktreePaths::from_project(
                                 ws.read(cx).project().read(cx),
                                 cx,
@@ -1251,58 +1533,58 @@ impl Sidebar {
                             let worktrees = worktree_info_from_thread_paths(&ws_worktree_paths);
                             entries.push(ListEntry::DraftThread {
                                 draft_id: Some(*draft_id),
-                                key: group_key.clone(),
+                                key: section_key.clone(),
                                 workspace: Some(ws.clone()),
                                 worktrees,
                             });
                         }
                     }
-                }
 
-                let total = threads.len();
+                    let total = threads.len();
 
-                let extra_batches = self.expanded_groups.get(&group_key).copied().unwrap_or(0);
-                let threads_to_show =
-                    DEFAULT_THREADS_SHOWN + (extra_batches * DEFAULT_THREADS_SHOWN);
-                let count = threads_to_show.min(total);
+                    let extra_batches =
+                        self.expanded_groups.get(section_key).copied().unwrap_or(0);
+                    let threads_to_show =
+                        DEFAULT_THREADS_SHOWN + (extra_batches * DEFAULT_THREADS_SHOWN);
+                    let count = threads_to_show.min(total);
 
-                let mut promoted_threads: HashSet<acp::SessionId> = HashSet::new();
+                    let mut promoted_threads: HashSet<acp::SessionId> = HashSet::new();
 
-                // Build visible entries in a single pass. Threads within
-                // the cutoff are always shown. Threads beyond it are shown
-                // only if they should be promoted (running, waiting, or
-                // focused)
-                for (index, thread) in threads.into_iter().enumerate() {
-                    let is_hidden = index >= count;
+                    // Build visible entries in a single pass. Threads within
+                    // the cutoff are always shown. Threads beyond it are shown
+                    // only if they should be promoted (running, waiting, or focused).
+                    for (index, thread) in threads.into_iter().enumerate() {
+                        let is_hidden = index >= count;
 
-                    let session_id = &thread.metadata.session_id;
-                    if is_hidden {
-                        let is_promoted = thread.status == AgentThreadStatus::Running
-                            || thread.status == AgentThreadStatus::WaitingForConfirmation
-                            || notified_threads.contains(session_id)
-                            || self.active_entry.as_ref().is_some_and(|active| {
-                                active.matches_entry(&ListEntry::Thread(thread.clone()))
-                            });
-                        if is_promoted {
-                            promoted_threads.insert(session_id.clone());
+                        let session_id = &thread.metadata.session_id;
+                        if is_hidden {
+                            let is_promoted = thread.status == AgentThreadStatus::Running
+                                || thread.status == AgentThreadStatus::WaitingForConfirmation
+                                || notified_threads.contains(session_id)
+                                || self.active_entry.as_ref().is_some_and(|active| {
+                                    active.matches_entry(&ListEntry::Thread(thread.clone()))
+                                });
+                            if is_promoted {
+                                promoted_threads.insert(session_id.clone());
+                            }
+                            if !promoted_threads.contains(session_id) {
+                                continue;
+                            }
                         }
-                        if !promoted_threads.contains(session_id) {
-                            continue;
-                        }
+
+                        current_session_ids.insert(session_id.clone());
+                        entries.push(thread.into());
                     }
 
-                    current_session_ids.insert(session_id.clone());
-                    entries.push(thread.into());
-                }
+                    let visible = count + promoted_threads.len();
+                    let is_fully_expanded = visible >= total;
 
-                let visible = count + promoted_threads.len();
-                let is_fully_expanded = visible >= total;
-
-                if total > DEFAULT_THREADS_SHOWN {
-                    entries.push(ListEntry::ViewMore {
-                        key: group_key.clone(),
-                        is_fully_expanded,
-                    });
+                    if total > DEFAULT_THREADS_SHOWN {
+                        entries.push(ListEntry::ViewMore {
+                            key: section_key.clone(),
+                            is_fully_expanded,
+                        });
+                    }
                 }
             }
         }
@@ -1689,7 +1971,7 @@ impl Sidebar {
                                     }
                                 });
                                 if let Some(workspace) = workspace {
-                                    this.create_new_thread(&workspace, window, cx);
+                                    this.create_new_thread(&workspace, None, window, cx);
                                 } else {
                                     this.open_workspace_and_create_draft(&key, window, cx);
                                 }
@@ -2927,6 +3209,26 @@ impl Sidebar {
             store.archive(session_id, in_flight_archive, cx);
         });
 
+        // [fork] close agent session on archive to free agent-side memory
+        let workspace = thread_folder_paths
+            .and_then(|paths| {
+                self.multi_workspace
+                    .upgrade()
+                    .and_then(|mw| mw.read(cx).workspace_for_paths(paths, None, cx))
+            })
+            .or_else(|| {
+                self.multi_workspace
+                    .upgrade()
+                    .map(|mw| mw.read(cx).workspace().clone())
+            });
+        if let Some(workspace) = workspace {
+            if let Some(panel) = workspace.read(cx).panel::<AgentPanel>(cx) {
+                panel.update(cx, |panel, cx| {
+                    panel.close_agent_session(session_id.clone(), cx);
+                });
+            }
+        }
+
         let is_active = self
             .active_entry
             .as_ref()
@@ -2998,8 +3300,17 @@ impl Sidebar {
             });
 
         if let Some(workspace) = fallback_workspace {
+            let group_scope = self
+                .multi_workspace
+                .upgrade()
+                .map(|mw| {
+                    mw.read(cx)
+                        .project_group_key_for_workspace(&workspace, cx)
+                        .path_list()
+                        .clone()
+                });
             self.activate_workspace(&workspace, window, cx);
-            self.create_new_thread(&workspace, window, cx);
+            self.create_new_thread(&workspace, group_scope, window, cx);
         }
     }
 
@@ -3688,10 +3999,59 @@ impl Sidebar {
             return;
         };
 
-        self.create_new_thread(&workspace, window, cx);
+        self.create_new_thread(&workspace, None, window, cx);
     }
 
     fn create_new_thread(
+        &mut self,
+        workspace: &Entity<Workspace>,
+        scope: Option<PathList>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(multi_workspace) = self.multi_workspace.upgrade() else {
+            return;
+        };
+
+        // For multi-folder workspaces, show a scope picker if no scope was given.
+        if scope.is_none() && workspace.read(cx).visible_worktrees(cx).count() > 1 {
+            self.show_scope_picker(workspace, window, cx);
+            return;
+        }
+
+        let scope = scope.unwrap_or_else(|| {
+            multi_workspace
+                .read(cx)
+                .project_group_key_for_workspace(workspace, cx)
+                .path_list()
+                .clone()
+        });
+
+        multi_workspace.update(cx, |mw, cx| {
+            mw.activate(workspace.clone(), window, cx);
+        });
+
+        let draft_id = workspace.update(cx, |ws, cx| {
+            let panel = ws.panel::<AgentPanel>(cx)?;
+            let id = panel.update(cx, |panel, cx| {
+                panel.new_thread_with_scope(scope.clone(), window, cx) // [fork] per-folder scope tracking
+            });
+            ws.focus_panel::<AgentPanel>(window, cx);
+            Some(id)
+        });
+
+        if let Some(id) = draft_id {
+            self.active_entry = Some(ActiveEntry::Draft {
+                id,
+                scope: Some(scope),
+                workspace: workspace.clone(),
+            });
+        }
+
+        self.update_entries(cx);
+    }
+
+    fn show_scope_picker(
         &mut self,
         workspace: &Entity<Workspace>,
         window: &mut Window,
@@ -3701,25 +4061,106 @@ impl Sidebar {
             return;
         };
 
-        multi_workspace.update(cx, |multi_workspace, cx| {
-            multi_workspace.activate(workspace.clone(), window, cx);
-        });
+        let group_key =
+            multi_workspace
+                .read(cx)
+                .project_group_key_for_workspace(workspace, cx);
+        let workspace_paths = group_key.path_list();
 
-        let draft_id = workspace.update(cx, |workspace, cx| {
-            let panel = workspace.panel::<AgentPanel>(cx)?;
-            let draft_id = panel.update(cx, |panel, cx| {
-                let id = panel.create_draft(window, cx);
-                panel.activate_draft(id, true, window, cx);
-                id
+        // Build the list of choosable scopes: one per individual root, plus the combined.
+        let mut scope_path_lists: Vec<PathList> = workspace_paths
+            .paths()
+            .iter()
+            .map(|p| PathList::new(std::slice::from_ref(p)))
+            .collect();
+        let combined = workspace_paths.clone();
+        if !scope_path_lists.contains(&combined) {
+            scope_path_lists.push(combined);
+        }
+
+        let scope_path_detail_map: HashMap<PathBuf, usize> = workspace_paths
+            .paths()
+            .iter()
+            .cloned()
+            .zip(std::iter::repeat(0))
+            .collect();
+        let scopes: Vec<(SharedString, PathList)> = scope_path_lists
+            .into_iter()
+            .map(|path_list| {
+                let label = ProjectGroupKey::new(group_key.host(), path_list.clone())
+                    .display_name(&scope_path_detail_map);
+                (label, path_list)
+            })
+            .collect();
+
+        let picker = cx.new(|cx| ScopePickerModal::new(scopes, workspace.clone(), window, cx));
+        let workspace = workspace.clone();
+
+        let mut subscriptions = Vec::new();
+        subscriptions.push(cx.subscribe_in(
+            &picker,
+            window,
+            move |this, _emitter, event: &ScopePickerEvent, window, cx| match event {
+                ScopePickerEvent::Confirmed {
+                    workspace,
+                    scope,
+                } => {
+                    this.dismiss_scope_picker(cx);
+                    let Some(multi_workspace) = this.multi_workspace.upgrade() else {
+                        return;
+                    };
+                    multi_workspace.update(cx, |mw, cx| {
+                        mw.activate(workspace.clone(), window, cx);
+                    });
+                    let draft_id = workspace.update(cx, |ws, cx| {
+                        let panel = ws.panel::<AgentPanel>(cx)?;
+                        let id = panel.update(cx, |panel, cx| {
+                            panel.new_thread_with_scope(scope.clone(), window, cx) // [fork] per-folder scope tracking
+                        });
+                        ws.focus_panel::<AgentPanel>(window, cx);
+                        Some(id)
+                    });
+                    if let Some(id) = draft_id {
+                        this.active_entry = Some(ActiveEntry::Draft {
+                            id,
+                            scope: Some(scope.clone()),
+                            workspace: workspace.clone(),
+                        });
+                    }
+                    this.update_entries(cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &picker,
+            window,
+            |this, _emitter, _event: &DismissEvent, _window, cx| {
+                this.dismiss_scope_picker(cx);
+            },
+        ));
+
+        let overlay_view = gpui::AnyView::from(picker.clone());
+        self.scope_picker = Some(picker);
+        self._scope_picker_subscriptions = subscriptions;
+
+        if let Some(mw) = self.multi_workspace.upgrade() {
+            mw.update(cx, |mw, cx| {
+                mw.activate(workspace, window, cx);
+                mw.set_sidebar_overlay(Some(overlay_view), cx);
             });
-            workspace.focus_panel::<AgentPanel>(window, cx);
-            Some(draft_id)
-        });
+        }
 
-        if let Some(draft_id) = draft_id {
-            self.active_entry = Some(ActiveEntry::Draft {
-                id: draft_id,
-                workspace: workspace.clone(),
+        if let Some(picker) = &self.scope_picker {
+            window.focus(&picker.focus_handle(cx), cx);
+        }
+    }
+
+    fn dismiss_scope_picker(&mut self, cx: &mut Context<Self>) {
+        self.scope_picker = None;
+        self._scope_picker_subscriptions.clear();
+        if let Some(mw) = self.multi_workspace.upgrade() {
+            mw.update(cx, |mw, cx| {
+                mw.set_sidebar_overlay(None, cx);
             });
         }
     }
@@ -3737,17 +4178,23 @@ impl Sidebar {
             });
         }
 
-        workspace.update(cx, |ws, cx| {
+        let scope = workspace.update(cx, |ws, cx| {
             if let Some(panel) = ws.panel::<AgentPanel>(cx) {
+                let scope = panel.read(cx).draft_scope(draft_id).cloned(); // [fork] per-folder scope tracking
                 panel.update(cx, |panel, cx| {
                     panel.activate_draft(draft_id, true, window, cx);
                 });
+                ws.focus_panel::<AgentPanel>(window, cx);
+                scope
+            } else {
+                ws.focus_panel::<AgentPanel>(window, cx);
+                None
             }
-            ws.focus_panel::<AgentPanel>(window, cx);
         });
 
         self.active_entry = Some(ActiveEntry::Draft {
             id: draft_id,
+            scope,
             workspace: workspace.clone(),
         });
 
@@ -3869,8 +4316,62 @@ impl Sidebar {
         Some(multi_workspace.project_group_key_for_workspace(multi_workspace.workspace(), cx))
     }
 
+    /// Returns the scoped section key for the currently active entry.
+    ///
+    /// Unlike `active_project_group_key`, which returns the combined group key for
+    /// the active workspace, this returns a scope-narrowed key when the active entry
+    /// is a thread or draft scoped to an individual project root.
+    fn active_section_key(&self, cx: &App) -> Option<ProjectGroupKey> {
+        match self.active_entry.as_ref() {
+            Some(ActiveEntry::Draft { workspace, scope, .. }) => {
+                let host = self
+                    .multi_workspace
+                    .upgrade()
+                    .map(|mw| {
+                        mw.read(cx)
+                            .project_group_key_for_workspace(workspace, cx)
+                            .host()
+                    })
+                    .unwrap_or(None);
+                scope.as_ref()
+                    .map(|s| ProjectGroupKey::new(host, s.clone()))
+                    .or_else(|| self.active_project_group_key(cx))
+            }
+            Some(ActiveEntry::Thread { session_id, .. }) => {
+                // Find the thread in the current contents to get its folder_paths,
+                // then construct the section key from those paths.
+                self.contents.entries.iter().find_map(|entry| match entry {
+                    ListEntry::Thread(thread)
+                        if &thread.metadata.session_id == session_id =>
+                    {
+                        let host = match &thread.workspace {
+                            ThreadEntryWorkspace::Open(ws) => self
+                                .multi_workspace
+                                .upgrade()
+                                .map(|mw| {
+                                    mw.read(cx)
+                                        .project_group_key_for_workspace(ws, cx)
+                                        .host()
+                                })
+                                .unwrap_or(None),
+                            ThreadEntryWorkspace::Closed {
+                                project_group_key, ..
+                            } => project_group_key.host(),
+                        };
+                        Some(ProjectGroupKey::new(
+                            host,
+                            thread.metadata.folder_paths().clone(),
+                        ))
+                    }
+                    _ => None,
+                })
+            }
+            None => self.active_project_group_key(cx),
+        }
+    }
+
     fn active_project_header_position(&self, cx: &App) -> Option<usize> {
-        let active_key = self.active_project_group_key(cx)?;
+        let active_key = self.active_section_key(cx)?;
         self.contents
             .project_header_indices
             .iter()
@@ -3917,7 +4418,7 @@ impl Sidebar {
 
         if let Some(workspace) = self.multi_workspace.upgrade().and_then(|mw| {
             mw.read(cx)
-                .workspace_for_paths(key.path_list(), key.host().as_ref(), cx)
+                .workspace_containing_paths(key.path_list(), key.host().as_ref(), cx) // [fork] per-folder scope lookup
         }) {
             multi_workspace.update(cx, |multi_workspace, cx| {
                 multi_workspace.activate(workspace, window, cx);
@@ -4063,7 +4564,7 @@ impl Sidebar {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(active_key) = self.active_project_group_key(cx) else {
+        let Some(active_key) = self.active_section_key(cx) else {
             return;
         };
         self.expand_thread_group(&active_key, cx);
@@ -4075,7 +4576,7 @@ impl Sidebar {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(active_key) = self.active_project_group_key(cx) else {
+        let Some(active_key) = self.active_section_key(cx) else {
             return;
         };
         self.collapse_thread_group(&active_key, cx);
@@ -4090,7 +4591,7 @@ impl Sidebar {
         let Some(workspace) = self.active_workspace(cx) else {
             return;
         };
-        self.create_new_thread(&workspace, window, cx);
+        self.create_new_thread(&workspace, None, window, cx);
     }
 
     fn render_draft_thread(

@@ -43,7 +43,8 @@ fn assert_active_thread(sidebar: &Sidebar, session_id: &acp::SessionId, msg: &st
 }
 
 #[track_caller]
-fn assert_active_draft(sidebar: &Sidebar, workspace: &Entity<Workspace>, msg: &str) {
+fn assert_active_draft(sidebar: &Sidebar, workspace: &Entity<Workspace>, cx: &App, msg: &str) {
+    let _expected_scope = workspace.read(cx).project_group_key(cx).path_list().clone();
     assert!(
         matches!(&sidebar.active_entry, Some(ActiveEntry::Draft { workspace: ws, .. }) if ws == workspace),
         "{msg}: expected active_entry to be Draft for workspace {:?}, got {:?}",
@@ -214,6 +215,36 @@ async fn save_named_thread_metadata(
         project,
         cx,
     );
+    cx.run_until_parked();
+}
+
+/// Saves a thread scoped to `folder_paths` but belonging to a multi-folder
+/// workspace whose canonical key is `main_worktree_paths`.
+fn save_scoped_thread_metadata(
+    session_id: &str,
+    title: &str,
+    folder_paths: &[&str],
+    cx: &mut TestAppContext,
+) {
+    let paths = PathList::new(
+        &folder_paths
+            .iter()
+            .map(|p| Arc::<Path>::from(Path::new(p)))
+            .collect::<Vec<_>>(),
+    );
+    let metadata = ThreadMetadata {
+        session_id: acp::SessionId::new(Arc::from(session_id)),
+        agent_id: agent::ZED_AGENT_ID.clone(),
+        title: SharedString::from(title.to_string()),
+        updated_at: chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 1, 0, 0, 0).unwrap(),
+        created_at: None,
+        worktree_paths: ThreadWorktreePaths::from_folder_paths(&paths),
+        archived: false,
+        remote_connection: None,
+    };
+    cx.update(|cx| {
+        ThreadMetadataStore::global(cx).update(cx, |store, cx| store.save_manually(metadata, cx));
+    });
     cx.run_until_parked();
 }
 
@@ -2598,20 +2629,24 @@ async fn test_new_thread_button_works_after_adding_folder(cx: &mut TestAppContex
         );
     });
 
-    // Actually click "New Thread" by calling create_new_thread and
-    // verify a new draft is created.
+    // Actually click "New Thread" by calling create_new_thread with the combined
+    // scope (bypassing the picker, since we know the exact scope we want).
     let workspace = multi_workspace.read_with(cx, |mw, _cx| mw.workspace().clone());
+    let combined_scope = workspace.read_with(cx, |ws, cx| {
+        workspace::PathList::new(&ws.root_paths(cx))
+    });
     sidebar.update_in(cx, |sidebar, window, cx| {
-        sidebar.create_new_thread(&workspace, window, cx);
+        sidebar.create_new_thread(&workspace, Some(combined_scope), window, cx);
     });
     cx.run_until_parked();
 
     // After creating a new thread, the panel should now be in draft
     // state (no messages on the new thread).
-    sidebar.read_with(cx, |sidebar, _cx| {
+    sidebar.read_with(cx, |sidebar, cx| {
         assert_active_draft(
             sidebar,
             &workspace,
+            cx,
             "After creating a new thread active_entry should be Draft",
         );
     });
@@ -3426,10 +3461,11 @@ async fn test_cmd_n_shows_new_thread_entry(cx: &mut TestAppContext) {
         "After Cmd-N the sidebar should show a highlighted Draft entry"
     );
 
-    sidebar.read_with(cx, |sidebar, _cx| {
+    sidebar.read_with(cx, |sidebar, cx| {
         assert_active_draft(
             sidebar,
             &workspace,
+            cx,
             "active_entry should be Draft after Cmd-N",
         );
     });
@@ -3475,10 +3511,11 @@ async fn test_draft_with_server_session_shows_as_draft(cx: &mut TestAppContext) 
     );
 
     let workspace = multi_workspace.read_with(cx, |mw, _cx| mw.workspace().clone());
-    sidebar.read_with(cx, |sidebar, _cx| {
+    sidebar.read_with(cx, |sidebar, cx| {
         assert_active_draft(
             sidebar,
             &workspace,
+            cx,
             "Draft with server session should be Draft, not Thread",
         );
     });
@@ -3517,8 +3554,8 @@ async fn test_sending_message_from_draft_removes_draft(cx: &mut TestAppContext) 
         vec!["v [my-project]", "  [~ Draft] *", "  Hello *"],
         "draft should be visible before sending",
     );
-    sidebar.read_with(cx, |sidebar, _| {
-        assert_active_draft(sidebar, &workspace, "should be on draft before sending");
+    sidebar.read_with(cx, |sidebar, cx| {
+        assert_active_draft(sidebar, &workspace, cx, "should be on draft before sending");
     });
 
     // Simulate what happens when a draft sends its first message:
@@ -3667,10 +3704,11 @@ async fn test_cmd_n_shows_new_thread_entry_in_absorbed_worktree(cx: &mut TestApp
              a highlighted Draft entry under the main repo header"
     );
 
-    sidebar.read_with(cx, |sidebar, _cx| {
+    sidebar.read_with(cx, |sidebar, cx| {
         assert_active_draft(
             sidebar,
             &worktree_workspace,
+            cx,
             "active_entry should be Draft after Cmd-N",
         );
     });
@@ -5959,7 +5997,7 @@ async fn test_archive_thread_active_entry_management(cx: &mut TestAppContext) {
 
     // Explicitly create a draft on workspace_b so the sidebar tracks one.
     sidebar.update_in(cx, |sidebar, window, cx| {
-        sidebar.create_new_thread(&workspace_b, window, cx);
+        sidebar.create_new_thread(&workspace_b, None, window, cx);
     });
     cx.run_until_parked();
 
@@ -6442,10 +6480,11 @@ async fn test_archive_last_thread_on_linked_worktree_with_no_siblings_creates_dr
     );
 
     // The active entry should be a draft on the main workspace.
-    sidebar.read_with(cx, |s, _| {
+    sidebar.read_with(cx, |s, cx| {
         assert_active_draft(
             s,
             &main_workspace,
+            cx,
             "active entry should be a draft on the main workspace",
         );
     });
@@ -6663,7 +6702,7 @@ async fn test_linked_worktree_workspace_reachable_and_dismissable(cx: &mut TestA
     // Auto-created drafts use the group's first workspace (the main one),
     // so a user-created draft is needed to make the linked worktree reachable.
     sidebar.update_in(cx, |sidebar, window, cx| {
-        sidebar.create_new_thread(&worktree_workspace, window, cx);
+        sidebar.create_new_thread(&worktree_workspace, None, window, cx);
     });
     cx.run_until_parked();
 
@@ -7297,7 +7336,7 @@ async fn test_startup_failed_restoration_shows_draft(cx: &mut TestAppContext) {
     // Simulate the startup fallback by creating a draft explicitly.
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
     sidebar.update_in(cx, |sidebar, window, cx| {
-        sidebar.create_new_thread(&workspace, window, cx);
+        sidebar.create_new_thread(&workspace, None, window, cx);
     });
     cx.run_until_parked();
 
@@ -7306,8 +7345,8 @@ async fn test_startup_failed_restoration_shows_draft(cx: &mut TestAppContext) {
         vec!["v [my-project]", "  [~ Draft] *"]
     );
 
-    sidebar.read_with(cx, |sidebar, _| {
-        assert_active_draft(sidebar, &workspace, "should show active draft");
+    sidebar.read_with(cx, |sidebar, cx| {
+        assert_active_draft(sidebar, &workspace, cx, "should show active draft");
     });
 }
 
@@ -7353,11 +7392,11 @@ async fn test_delete_last_draft_in_empty_group_shows_placeholder(cx: &mut TestAp
     // Create two drafts explicitly (test_new doesn't call load).
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
     sidebar.update_in(cx, |sidebar, window, cx| {
-        sidebar.create_new_thread(&workspace, window, cx);
+        sidebar.create_new_thread(&workspace, None, window, cx);
     });
     cx.run_until_parked();
     sidebar.update_in(cx, |sidebar, window, cx| {
-        sidebar.create_new_thread(&workspace, window, cx);
+        sidebar.create_new_thread(&workspace, None, window, cx);
     });
     cx.run_until_parked();
 
@@ -7534,7 +7573,7 @@ async fn test_plus_button_always_creates_new_draft(cx: &mut TestAppContext) {
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
     let simulate_plus_button =
         |sidebar: &mut Sidebar, window: &mut Window, cx: &mut Context<Sidebar>| {
-            sidebar.create_new_thread(&workspace, window, cx);
+            sidebar.create_new_thread(&workspace, None, window, cx);
         };
 
     // First + click: placeholder -> 1 tracked draft.
@@ -7607,7 +7646,7 @@ async fn test_activating_workspace_with_draft_does_not_create_extras(cx: &mut Te
 
     // Explicitly create a draft on workspace_b so the sidebar tracks one.
     sidebar.update_in(cx, |sidebar, window, cx| {
-        sidebar.create_new_thread(&workspace_b, window, cx);
+        sidebar.create_new_thread(&workspace_b, None, window, cx);
     });
     cx.run_until_parked();
 
@@ -7640,10 +7679,11 @@ async fn test_activating_workspace_with_draft_does_not_create_extras(cx: &mut Te
     );
 
     // The draft should be highlighted as active after switching back.
-    sidebar.read_with(cx, |sidebar, _| {
+    sidebar.read_with(cx, |sidebar, cx| {
         assert_active_draft(
             sidebar,
             &workspace_b,
+            cx,
             "draft should be active after switching back to its workspace",
         );
     });
@@ -8789,4 +8829,220 @@ async fn test_remote_project_integration_does_not_briefly_render_as_separate_pro
         group_after_update,
         entries_after_update,
     );
+}
+
+// ─── Per-scope section tests ────────────────────────────────────────────────
+
+#[gpui::test]
+async fn test_multi_folder_workspace_individual_scope_thread_shows_own_section(
+    cx: &mut TestAppContext,
+) {
+    // A thread scoped to /project-a in a [/project-a, /project-b] workspace
+    // should appear in its own [project-a] section, not under the combined header.
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        "/",
+        serde_json::json!({ "project-a": {}, "project-b": {} }),
+    )
+    .await;
+    cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+
+    let project =
+        project::Project::test(fs, ["/project-a".as_ref(), "/project-b".as_ref()], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+
+    // Thread with folder_paths = [/project-a], main_worktree_paths = [/project-a, /project-b].
+    save_scoped_thread_metadata("t-a", "Thread A", &["/project-a"], cx);
+
+    multi_workspace.update_in(cx, |_, _window, cx| cx.notify());
+    cx.run_until_parked();
+
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec!["v [project-a]", "  Thread A",],
+        "individual-scope thread should appear under its own [project-a] section"
+    );
+}
+
+#[gpui::test]
+async fn test_multi_folder_workspace_combined_and_individual_scope_threads(
+    cx: &mut TestAppContext,
+) {
+    // When there are both combined-scope threads and individual-scope threads,
+    // each scope should get its own section.
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        "/",
+        serde_json::json!({ "project-a": {}, "project-b": {} }),
+    )
+    .await;
+    cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+
+    let project =
+        project::Project::test(fs, ["/project-a".as_ref(), "/project-b".as_ref()], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+
+    // Individual-scope thread.
+    save_scoped_thread_metadata("t-a", "Thread A", &["/project-a"], cx);
+    // Combined-scope thread.
+    save_scoped_thread_metadata("t-ab", "Thread AB", &["/project-a", "/project-b"], cx);
+
+    multi_workspace.update_in(cx, |_, _window, cx| cx.notify());
+    cx.run_until_parked();
+
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec![
+            "v [project-a]",
+            "  Thread A",
+            "v [project-a, project-b]",
+            "  Thread AB",
+        ],
+        "individual and combined scoped threads should each get their own section"
+    );
+}
+
+#[gpui::test]
+async fn test_multi_folder_workspace_no_scoped_threads_shows_combined_section(
+    cx: &mut TestAppContext,
+) {
+    // When a multi-folder workspace has no threads, a single combined section
+    // should be shown as a fallback — not individual empty sections.
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        "/",
+        serde_json::json!({ "project-a": {}, "project-b": {} }),
+    )
+    .await;
+    cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+
+    let project =
+        project::Project::test(fs, ["/project-a".as_ref(), "/project-b".as_ref()], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+
+    multi_workspace.update_in(cx, |_, _window, cx| cx.notify());
+    cx.run_until_parked();
+
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec!["v [project-a, project-b]", "  [~ Draft]"],
+        "empty multi-folder workspace should show combined section, not individual empties"
+    );
+}
+
+#[gpui::test]
+async fn test_scoped_draft_only_marks_matching_section_active(cx: &mut TestAppContext) {
+    // When a draft is created for /project-a scope, only the [project-a] section
+    // header and draft entry should be highlighted — not other sections.
+    agent_ui::test_support::init_test(cx);
+    cx.update(|cx| {
+        ThreadStore::init_global(cx);
+        ThreadMetadataStore::init_global(cx);
+        language_model::LanguageModelRegistry::test(cx);
+        prompt_store::init(cx);
+    });
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        "/",
+        serde_json::json!({ "project-a": {}, "project-b": {} }),
+    )
+    .await;
+    cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+
+    let project =
+        project::Project::test(fs, ["/project-a".as_ref(), "/project-b".as_ref()], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, _panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+
+    // Seed a thread in each scope so both sections exist.
+    save_scoped_thread_metadata("t-a", "Thread A", &["/project-a"], cx);
+    save_scoped_thread_metadata("t-ab", "Thread AB", &["/project-a", "/project-b"], cx);
+
+    multi_workspace.update_in(cx, |_, _window, cx| cx.notify());
+    cx.run_until_parked();
+
+    // Create a draft scoped to /project-a.
+    let workspace = multi_workspace.read_with(cx, |mw, _cx| mw.workspace().clone());
+    let scope_a = PathList::new(&[Arc::<Path>::from(Path::new("/project-a"))]);
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.create_new_thread(&workspace, Some(scope_a.clone()), window, cx);
+    });
+    cx.run_until_parked();
+
+    // The draft entry should appear under [project-a] only.
+    let entries = visible_entries_as_strings(&sidebar, cx);
+    let project_a_pos = entries
+        .iter()
+        .position(|e| e == "v [project-a]")
+        .expect("[project-a] section header should be present");
+    let draft_pos = entries
+        .iter()
+        .position(|e| e.contains("Draft"))
+        .expect("draft entry should be present");
+    assert!(
+        draft_pos == project_a_pos + 1,
+        "draft should immediately follow [project-a] header; entries: {entries:?}"
+    );
+
+    // Verify active_entry has the correct scope.
+    sidebar.read_with(cx, |sidebar, _cx| {
+        assert!(
+            matches!(
+                &sidebar.active_entry,
+                Some(ActiveEntry::Draft { scope: Some(scope), .. }) if scope == &scope_a
+            ),
+            "active_entry should be Draft with /project-a scope, got {:?}",
+            sidebar.active_entry
+        );
+    });
+}
+
+#[gpui::test]
+async fn test_single_folder_workspace_unchanged_behavior(cx: &mut TestAppContext) {
+    // Single-folder workspaces should behave exactly as before: one section,
+    // no scope picker on Cmd-N.
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, _panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+
+    save_scoped_thread_metadata("t-1", "My Thread", &["/my-project"], cx);
+
+    multi_workspace.update_in(cx, |_, _window, cx| cx.notify());
+    cx.run_until_parked();
+
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec!["v [my-project]", "  My Thread"],
+        "single-folder workspace should show one section"
+    );
+
+    // Cmd-N should create draft immediately (no picker) since only one scope.
+    let workspace = multi_workspace.read_with(cx, |mw, _cx| mw.workspace().clone());
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.create_new_thread(&workspace, None, window, cx);
+    });
+    cx.run_until_parked();
+
+    // scope_picker should be None (picker not shown for single-folder).
+    sidebar.read_with(cx, |sidebar, _cx| {
+        assert!(
+            sidebar.scope_picker.is_none(),
+            "single-folder workspace should not show scope picker"
+        );
+        assert!(
+            matches!(&sidebar.active_entry, Some(ActiveEntry::Draft { .. })),
+            "single-folder Cmd-N should immediately create draft"
+        );
+    });
 }
