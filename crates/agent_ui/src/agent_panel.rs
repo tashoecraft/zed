@@ -1182,6 +1182,25 @@ impl AgentPanel {
         self.activate_draft(true, "agent_panel", window, cx);
     }
 
+    // [fork] scope support
+    pub fn new_thread_with_scope(
+        &mut self,
+        scope: PathList,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let agent = self.selected_agent(cx);
+        let thread = self.create_agent_thread(agent, None, Some(scope), None, None, "scope", window, cx);
+        self.set_base_view(
+            BaseView::AgentThread {
+                conversation_view: thread.conversation_view,
+            },
+            true,
+            window,
+            cx,
+        );
+    }
+
     pub fn new_external_agent_thread(
         &mut self,
         action: &NewExternalAgentThread,
