@@ -280,6 +280,10 @@ impl BranchDiff {
         self.repo.as_ref()
     }
 
+    pub fn tree_diff(&self) -> Option<&TreeDiff> {
+        self.tree_diff.as_ref()
+    }
+
     #[instrument(skip_all)]
     pub fn load_buffers(&mut self, cx: &mut Context<Self>) -> Vec<DiffBuffer> {
         let mut output = Vec::default();

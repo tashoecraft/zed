@@ -3,7 +3,7 @@ use crate::commit_modal::CommitModal;
 use crate::commit_tooltip::CommitTooltip;
 use crate::commit_view::CommitView;
 use crate::git_panel_settings::GitPanelScrollbarAccessor;
-use crate::project_diff::{self, BranchDiff, Diff, ProjectDiff};
+use crate::project_diff::{self, BranchDiffWithBase, Diff, OpenBranchDiffPicker, ProjectDiff};
 use crate::remote_output::{self, RemoteAction, SuccessMessage};
 use crate::{branch_picker, picker_prompt, render_remote_button};
 use crate::{
@@ -30,8 +30,8 @@ use git::repository::{
     UpstreamTrackingStatus, get_git_committer,
 };
 use git::stash::GitStash;
-use git::status::{DiffStat, StageStatus};
-use git::{Amend, Signoff, ToggleStaged, repository::RepoPath, status::FileStatus};
+use git::status::{DiffStat, FileStatus, StageStatus, StatusCode, TrackedStatus, TreeDiffStatus};
+use git::{Amend, Signoff, ToggleStaged, repository::RepoPath};
 use git::{
     ExpandCommitEditor, GitHostingProviderRegistry, RestoreTrackedFiles, StageAll, StashAll,
     StashApply, StashPop, TrashUntrackedFiles, UnstageAll,
@@ -54,7 +54,10 @@ use notifications::status_toast::{StatusToast, ToastIcon};
 use panel::{PanelHeader, panel_button, panel_filled_button, panel_icon_button};
 use project::{
     Fs, Project, ProjectPath,
-    git_store::{GitStoreEvent, Repository, RepositoryEvent, RepositoryId, pending_op},
+    git_store::{
+        GitStoreEvent, Repository, RepositoryEvent, RepositoryId, branch_diff::BranchDiff,
+        pending_op,
+    },
     project_settings::{GitPathStyle, ProjectSettings},
 };
 use prompt_store::{BuiltInPrompt, PromptId, PromptStore, RULES_FILE_NAMES};
@@ -656,6 +659,10 @@ pub struct GitPanel {
     stash_entries: GitStash,
 
     _settings_subscription: Subscription,
+
+    // [fork] compare with branch
+    compare_base: Option<(SharedString, Entity<BranchDiff>)>,
+    _compare_base_subscription: Option<Subscription>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -842,6 +849,8 @@ impl GitPanel {
                 bulk_staging: None,
                 stash_entries: Default::default(),
                 _settings_subscription,
+                compare_base: None,
+                _compare_base_subscription: None,
             };
 
             this.schedule_update(window, cx);
@@ -3549,6 +3558,45 @@ impl GitPanel {
 
         self.stash_entries = repo.cached_stash();
 
+        // [fork] compare with branch — replace entry source with tree diff when in compare mode
+        if let Some((_, branch_diff)) = &self.compare_base {
+            if let Some(tree_diff) = branch_diff.read(cx).tree_diff() {
+                let mut sorted_entries: Vec<_> = tree_diff.entries.iter().collect();
+                sorted_entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+                for (repo_path, diff_status) in sorted_entries {
+                    let status = match diff_status {
+                        TreeDiffStatus::Added => FileStatus::Tracked(TrackedStatus {
+                            index_status: StatusCode::Added,
+                            worktree_status: StatusCode::Added,
+                        }),
+                        TreeDiffStatus::Modified { .. } => FileStatus::Tracked(TrackedStatus {
+                            index_status: StatusCode::Modified,
+                            worktree_status: StatusCode::Modified,
+                        }),
+                        TreeDiffStatus::Deleted { .. } => FileStatus::Tracked(TrackedStatus {
+                            index_status: StatusCode::Deleted,
+                            worktree_status: StatusCode::Deleted,
+                        }),
+                    };
+                    self.changes_count += 1;
+                    let is_new = matches!(diff_status, TreeDiffStatus::Added);
+                    let entry = GitStatusEntry {
+                        repo_path: repo_path.clone(),
+                        status,
+                        staging: StageStatus::Unstaged,
+                        diff_stat: None,
+                    };
+                    if group_by_status && is_new {
+                        new_entries.push(entry);
+                    } else {
+                        changed_entries.push(entry);
+                    }
+                }
+            }
+            // Skip staging-related single-entry tracking and the normal status loop
+            // by jumping straight to the layout phase.
+        } else {
+
         for entry in repo.cached_status() {
             self.changes_count += 1;
             let is_conflict = repo.had_conflict_on_last_merge_head_change(&entry.repo_path);
@@ -3613,6 +3661,8 @@ impl GitPanel {
         if conflict_entries.is_empty() && changed_entries.len() == 1 {
             self.single_tracked_entry = changed_entries.first().cloned();
         }
+
+        } // end of normal-mode else block
 
         let mut push_entry =
             |this: &mut Self,
@@ -4631,9 +4681,6 @@ impl GitPanel {
         let has_no_repo = self.active_repository.is_none();
         let worktree_count = self.project.read(cx).visible_worktrees(cx).count();
 
-        let should_show_branch_diff =
-            has_repo && self.changes_count == 0 && !self.is_on_main_branch(cx);
-
         let label = if has_repo {
             "No changes to commit"
         } else {
@@ -4661,24 +4708,107 @@ impl GitPanel {
                         }),
                 )
             })
-            .when(should_show_branch_diff, |this| {
-                this.child(
+    }
+
+    // [fork] compare with branch — shown regardless of uncommitted changes
+    fn render_branch_diff_button(
+        &self,
+        _entity: &Entity<Self>,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        if self.active_repository.is_none() || self.is_on_main_branch(cx) {
+            return None;
+        }
+
+        if let Some((base_ref, _)) = &self.compare_base {
+            let base_ref = base_ref.clone();
+            Some(
+                h_flex()
+                    .px_2()
+                    .pb_1p5()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .px_2()
+                            .py_1()
+                            .gap_1()
+                            .rounded_md()
+                            .bg(cx.theme().colors().element_background)
+                            .child(
+                                Icon::new(IconName::GitBranch)
+                                    .size(IconSize::XSmall)
+                                    .color(Color::Muted),
+                            )
+                            .child(
+                                Label::new(format!("vs {base_ref}"))
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
+                            ),
+                    )
+                    .child(
+                        IconButton::new("clear-compare", IconName::Close)
+                            .icon_size(IconSize::XSmall)
+                            .tooltip(Tooltip::text("Clear branch comparison"))
+                            .on_click(cx.listener(Self::clear_compare_base)),
+                    ),
+            )
+        } else {
+            Some(
+                h_flex().px_2().pb_1p5().gap_1().child(
                     panel_filled_button("View Branch Diff")
                         .tooltip(move |_, cx| {
                             Tooltip::with_meta(
                                 "Branch Diff",
-                                Some(&BranchDiff),
-                                "Show diff between working directory and default branch",
+                                Some(&OpenBranchDiffPicker),
+                                "Show diff between working directory and a chosen branch",
                                 cx,
                             )
                         })
                         .on_click(move |_, _, cx| {
                             cx.defer(move |cx| {
-                                cx.dispatch_action(&BranchDiff);
+                                cx.dispatch_action(&OpenBranchDiffPicker);
                             })
                         }),
-                )
-            })
+                ),
+            )
+        }
+    }
+
+    // [fork] compare with branch
+    fn on_branch_diff_with_base(
+        &mut self,
+        action: &BranchDiffWithBase,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let base_ref = action.base_ref.clone();
+        let branch_diff_entity = cx.new(|cx| {
+            BranchDiff::new(
+                project::git_store::branch_diff::DiffBase::Merge {
+                    base_ref: base_ref.clone(),
+                },
+                self.project.clone(),
+                window,
+                cx,
+            )
+        });
+        let subscription = cx.subscribe_in(
+            &branch_diff_entity,
+            window,
+            |this, _, _event, window, cx| {
+                this.update_visible_entries(window, cx);
+            },
+        );
+        self.compare_base = Some((base_ref, branch_diff_entity));
+        self._compare_base_subscription = Some(subscription);
+        self.update_visible_entries(window, cx);
+    }
+
+    fn clear_compare_base(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.compare_base = None;
+        self._compare_base_subscription = None;
+        self.update_visible_entries(window, cx);
     }
 
     fn is_on_main_branch(&self, cx: &Context<Self>) -> bool {
@@ -5693,6 +5823,8 @@ impl Render for GitPanel {
             .when(has_write_access && has_co_authors, |git_panel| {
                 git_panel.on_action(cx.listener(Self::toggle_fill_co_authors))
             })
+            // [fork] compare with branch
+            .on_action(cx.listener(Self::on_branch_diff_with_base))
             .on_action(cx.listener(Self::toggle_sort_by_path))
             .on_action(cx.listener(Self::toggle_tree_view))
             .size_full()
@@ -5702,6 +5834,7 @@ impl Render for GitPanel {
                 v_flex()
                     .size_full()
                     .children(self.render_panel_header(window, cx))
+                    .children(self.render_branch_diff_button(&cx.entity(), cx)) // [fork] compare with branch
                     .map(|this| {
                         if let Some(repo) = self.active_repository.clone()
                             && has_entries
@@ -5711,12 +5844,15 @@ impl Render for GitPanel {
                             this.child(self.render_empty_state(cx).into_any_element())
                         }
                     })
-                    .children(self.render_footer(window, cx))
-                    .when(self.amend_pending, |this| {
-                        this.child(self.render_pending_amend(cx))
-                    })
-                    .when(!self.amend_pending, |this| {
-                        this.children(self.render_previous_commit(window, cx))
+                    // [fork] compare with branch — hide commit UI in compare mode
+                    .when(self.compare_base.is_none(), |this| {
+                        this.children(self.render_footer(window, cx))
+                            .when(self.amend_pending, |this| {
+                                this.child(self.render_pending_amend(cx))
+                            })
+                            .when(!self.amend_pending, |this| {
+                                this.children(self.render_previous_commit(window, cx))
+                            })
                     })
                     .into_any_element(),
             )
